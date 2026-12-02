@@ -30,13 +30,18 @@ from nucleo.auth import UsuarioActual, obtener_usuario_actual, require_rol
 from nucleo.excepciones import ErrorRecursoNoEncontrado
 from nucleo.http_utils import obtener_ip_cliente, obtener_request_id
 from nucleo.rate_limit import verificar_rate_limit
-from schemas.etl.peticion import PeticionIniciarCorrida
+from schemas.etl.peticion import (
+    PeticionActualizarProgramacion,
+    PeticionCrearProgramacion,
+    PeticionIniciarCorrida,
+)
 from schemas.etl.respuesta import (
     RespuestaCorridaIniciada,
     RespuestaDetalleCorrida,
     RespuestaFactDisponible,
     RespuestaHistorialCorrida,
     RespuestaPasoCorrida,
+    RespuestaProgramacionETL,
 )
 from servicios.servicio_auth import registrar_accion
 from servicios.servicio_etl import (
@@ -53,6 +58,7 @@ from servicios.servicio_etl import (
 from servicios.servicio_auditoria import obtener_historial
 from repositorios.repo_auditoria import contar_fallos_recientes
 from repositorios.repo_corridas import obtener_resumen_control_plane
+import repositorios.repo_programaciones as r_prog
 
 enrutador_etl = APIRouter(prefix="/v1/etl", tags=["ETL"])
 
@@ -292,3 +298,160 @@ async def cancelar(
     if not cancelado:
         return {"mensaje": "La corrida ya no estaba en estado activo.", "cancelado": False}
     return {"mensaje": "Cancelación solicitada. El runner detendrá el proceso en breve.", "cancelado": True}
+
+
+# ── Task Scheduler: /programaciones ──────────────────────────────────────────
+
+def _rl_programaciones(request: Request) -> None:
+    """Rate-limit: máx 30 mutaciones de programación por 60s por IP."""
+    verificar_rate_limit(request, max_intentos=30, ventana_segundos=60)
+
+
+@enrutador_etl.get(
+    "/programaciones",
+    response_model=list[RespuestaProgramacionETL],
+    summary="Lista tareas programadas del ETL (Task Scheduler)",
+    dependencies=[Depends(require_rol("viewer"))],
+)
+async def listar_programaciones_etl() -> list[RespuestaProgramacionETL]:
+    filas = await asyncio.to_thread(r_prog.listar_programaciones)
+    return [RespuestaProgramacionETL(**f) for f in filas]
+
+
+@enrutador_etl.post(
+    "/programaciones",
+    response_model=RespuestaProgramacionETL,
+    summary="Crea una tarea programada ETL",
+    dependencies=[Depends(require_rol("operador_etl")), Depends(_rl_programaciones)],
+)
+async def crear_programacion_etl(
+    cuerpo: PeticionCrearProgramacion,
+    request: Request,
+    usuario: Annotated[UsuarioActual, Depends(obtener_usuario_actual)],
+) -> RespuestaProgramacionETL:
+    creada = await asyncio.to_thread(
+        r_prog.crear_programacion,
+        nombre=cuerpo.nombre,
+        descripcion=cuerpo.descripcion,
+        activo=cuerpo.activo,
+        tipo_frecuencia=cuerpo.tipo_frecuencia,
+        zona_horaria=cuerpo.zona_horaria,
+        hora_ejecucion=cuerpo.hora_ejecucion,
+        dias_semana=cuerpo.dias_semana,
+        intervalo_horas=cuerpo.intervalo_horas,
+        modo_ejecucion=cuerpo.modo_ejecucion,
+        facts=cuerpo.facts,
+        incluir_dependencias=cuerpo.incluir_dependencias,
+        refrescar_gold=cuerpo.refrescar_gold,
+        forzar_relectura=cuerpo.forzar_relectura,
+        max_reintentos=cuerpo.max_reintentos,
+        timeout_seg=cuerpo.timeout_seg,
+        evitar_solapamiento=cuerpo.evitar_solapamiento,
+        usuario=usuario.nombre_usuario,
+    )
+    await registrar_accion(
+        nombre_usuario=usuario.nombre_usuario,
+        accion="CREAR_PROGRAMACION_ETL",
+        endpoint=str(request.url),
+        request_id=obtener_request_id(request),
+        ip_origen=obtener_ip_cliente(request),
+        detalle=json.dumps({
+            "id_programacion": creada["id_programacion"],
+            "nombre": creada["nombre"],
+            "tipo": creada["tipo_frecuencia"],
+        }, ensure_ascii=False),
+    )
+    return RespuestaProgramacionETL(**creada)
+
+
+@enrutador_etl.patch(
+    "/programaciones/{id_programacion}",
+    response_model=RespuestaProgramacionETL,
+    summary="Edita o activa/pausa una tarea programada ETL",
+    dependencies=[Depends(require_rol("operador_etl")), Depends(_rl_programaciones)],
+)
+async def actualizar_programacion_etl(
+    id_programacion: int,
+    cuerpo: PeticionActualizarProgramacion,
+    request: Request,
+    usuario: Annotated[UsuarioActual, Depends(obtener_usuario_actual)],
+) -> RespuestaProgramacionETL:
+    cambios = cuerpo.model_dump(exclude_unset=True)
+    actualizada = await asyncio.to_thread(
+        r_prog.actualizar_programacion,
+        id_programacion,
+        cambios,
+        usuario.nombre_usuario,
+    )
+    await registrar_accion(
+        nombre_usuario=usuario.nombre_usuario,
+        accion="ACTUALIZAR_PROGRAMACION_ETL",
+        endpoint=str(request.url),
+        request_id=obtener_request_id(request),
+        ip_origen=obtener_ip_cliente(request),
+        detalle=json.dumps({
+            "id_programacion": id_programacion,
+            "campos": sorted(cambios.keys()),
+        }, ensure_ascii=False),
+    )
+    return RespuestaProgramacionETL(**actualizada)
+
+
+@enrutador_etl.delete(
+    "/programaciones/{id_programacion}",
+    summary="Elimina una tarea programada ETL",
+    dependencies=[Depends(require_rol("operador_etl")), Depends(_rl_programaciones)],
+)
+async def eliminar_programacion_etl(
+    id_programacion: int,
+    request: Request,
+    usuario: Annotated[UsuarioActual, Depends(obtener_usuario_actual)],
+) -> dict:
+    eliminada = await asyncio.to_thread(r_prog.eliminar_programacion, id_programacion)
+    if not eliminada:
+        raise ErrorRecursoNoEncontrado(f"Programación '{id_programacion}'")
+    await registrar_accion(
+        nombre_usuario=usuario.nombre_usuario,
+        accion="ELIMINAR_PROGRAMACION_ETL",
+        endpoint=str(request.url),
+        request_id=obtener_request_id(request),
+        ip_origen=obtener_ip_cliente(request),
+        detalle=f"id_programacion={id_programacion}",
+    )
+    return {"eliminado": True, "id_programacion": id_programacion}
+
+
+@enrutador_etl.post(
+    "/programaciones/{id_programacion}/ejecutar",
+    response_model=RespuestaCorridaIniciada,
+    summary="Dispara manualmente una tarea programada ETL ahora mismo",
+    dependencies=[Depends(require_rol("operador_etl")), Depends(_rl_iniciar)],
+)
+async def ejecutar_programacion_ahora(
+    id_programacion: int,
+    request: Request,
+    usuario: Annotated[UsuarioActual, Depends(obtener_usuario_actual)],
+) -> RespuestaCorridaIniciada:
+    datos = await asyncio.to_thread(
+        r_prog.disparar_programacion_manual,
+        id_programacion,
+        usuario.nombre_usuario,
+    )
+    await registrar_accion(
+        nombre_usuario=usuario.nombre_usuario,
+        accion="EJECUTAR_PROGRAMACION_ETL",
+        endpoint=str(request.url),
+        request_id=obtener_request_id(request),
+        ip_origen=obtener_ip_cliente(request),
+        detalle=json.dumps({
+            "id_programacion": id_programacion,
+            "id_corrida": datos["id_corrida"],
+        }, ensure_ascii=False),
+    )
+    return RespuestaCorridaIniciada(
+        id_corrida=datos["id_corrida"],
+        id_log=datos.get("id_log"),
+        iniciado_por=datos["iniciado_por"],
+        fecha_inicio=datos["fecha_inicio"],
+        url_stream=f"/api/v1/etl/corridas/{datos['id_corrida']}/eventos",
+    )

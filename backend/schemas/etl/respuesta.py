@@ -48,6 +48,8 @@ class RespuestaPasoCorrida(BaseModel):
     fecha_inicio: datetime | None  = Field(default=None)
     fecha_fin:    datetime | None  = Field(default=None)
     mensaje_error: str | None      = Field(default=None)
+    filas_procesadas: int          = Field(default=0)
+    filas_rechazadas: int          = Field(default=0)
 
     model_config = {"from_attributes": True}
 
@@ -84,5 +86,35 @@ class RespuestaFactDisponible(BaseModel):
     marts: list[str]
     releer_bronce_por_estado: bool
     estrategia_rerun: str
+
+    model_config = {"from_attributes": True}
+
+
+class RespuestaProgramacionETL(BaseModel):
+    id_programacion: int
+    nombre: str
+    descripcion: str | None = Field(default=None)
+    activo: bool
+    tipo_frecuencia: str
+    zona_horaria: str = Field(default="America/Lima")
+    hora_ejecucion: str | None = Field(default=None)
+    dias_semana: list[str] = Field(default_factory=list)
+    intervalo_horas: int | None = Field(default=None)
+    modo_ejecucion: str
+    facts: list[str] = Field(default_factory=list)
+    incluir_dependencias: bool = Field(default=True)
+    refrescar_gold: bool = Field(default=True)
+    forzar_relectura: bool = Field(default=False)
+    max_reintentos: int = Field(default=1)
+    timeout_seg: int = Field(default=3600)
+    evitar_solapamiento: bool = Field(default=True)
+    ultima_ejecucion_utc: datetime | None = Field(default=None)
+    proxima_ejecucion_utc: datetime | None = Field(default=None)
+    ultima_corrida_id: str | None = Field(default=None)
+    ultimo_estado: str | None = Field(default=None)
+    creado_por: str
+    actualizado_por: str
+    creado_en_utc: datetime | None = Field(default=None)
+    actualizado_en_utc: datetime | None = Field(default=None)
 
     model_config = {"from_attributes": True}

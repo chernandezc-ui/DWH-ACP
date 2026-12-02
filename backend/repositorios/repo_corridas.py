@@ -5,7 +5,6 @@ Operaciones sobre Control.Corrida, Corrida_Evento y Corrida_Paso.
 """
 
 from __future__ import annotations
-from datetime import datetime, timezone
 import time
 from typing import Literal
 
@@ -27,24 +26,25 @@ def insertar_corrida(
     comentario: str | None = None,
     max_reintentos: int = 0,
     timeout_segundos: int = 3600,
+    intento_numero: int = 1,
 ) -> None:
     with obtener_engine().begin() as con:
         con.execute(
             text("""
                 INSERT INTO Control.Corrida
                     (ID_Corrida, Iniciado_Por, Comentario, Estado,
-                     Max_Reintentos, Timeout_Segundos, Fecha_Solicitud)
+                     Intento_Numero, Max_Reintentos, Timeout_Segundos, Fecha_Solicitud)
                 VALUES
                     (:id, :usuario, :comentario, 'PENDIENTE',
-                     :max_ret, :timeout, :ahora)
+                     :intento, :max_ret, :timeout, SYSUTCDATETIME())
             """),
             {
                 "id":         id_corrida,
                 "usuario":    iniciado_por,
                 "comentario": comentario,
+                "intento":    max(1, int(intento_numero)),
                 "max_ret":    max_reintentos,
                 "timeout":    timeout_segundos,
-                "ahora":      datetime.now(tz=timezone.utc),
             },
         )
 
@@ -114,11 +114,11 @@ _SQL_ACTUALIZAR_ESTADO_CORRIDA = text("""
     UPDATE Control.Corrida
     SET Estado = :estado,
         Fecha_Inicio = CASE
-            WHEN :estado = 'EJECUTANDO' THEN :ahora
+            WHEN :estado = 'EJECUTANDO' THEN SYSUTCDATETIME()
             ELSE Fecha_Inicio
         END,
         Fecha_Fin = CASE
-            WHEN :estado IN ('OK','ERROR','CANCELADO','TIMEOUT') THEN :ahora
+            WHEN :estado IN ('OK','ERROR','CANCELADO','TIMEOUT') THEN SYSUTCDATETIME()
             ELSE Fecha_Fin
         END,
         PID_Runner = CASE
@@ -148,7 +148,6 @@ def actualizar_estado_corrida(
     params = {
         "id": id_corrida,
         "estado": estado,
-        "ahora": datetime.now(tz=timezone.utc),
         "pid": pid_runner,
         "tiene_mensaje": 1 if mensaje_final is not None else 0,
         "msg": (mensaje_final or "")[:1000],
@@ -168,13 +167,41 @@ def actualizar_heartbeat_corrida(id_corrida: str, pid: int) -> None:
             con.execute(
                 text("""
                     UPDATE Control.Corrida
-                    SET Heartbeat_Ultimo = :ahora, PID_Runner = :pid
+                    SET Heartbeat_Ultimo = SYSUTCDATETIME(), PID_Runner = :pid
                     WHERE ID_Corrida = :id
                 """),
-                {"ahora": datetime.now(tz=timezone.utc), "pid": pid, "id": id_corrida},
+                {"pid": pid, "id": id_corrida},
             )
     except SQLAlchemyError:
         log.warning("No se pudo actualizar heartbeat", extra={"id_corrida": id_corrida})
+
+def marcar_corridas_huerfanas_timeout(timeout_seg: int = 120) -> list[str]:
+    """
+    Marca como TIMEOUT en SQL Server (reloj único SYSUTCDATETIME) todas las corridas
+    en EJECUTANDO sin heartbeat reciente. Retorna la lista de ID_Corrida afectadas.
+    """
+    try:
+        with obtener_engine().begin() as con:
+            filas = con.execute(
+                text("""
+                    UPDATE Control.Corrida
+                    SET Estado = 'TIMEOUT',
+                        Fecha_Fin = SYSUTCDATETIME(),
+                        PID_Runner = NULL,
+                        Mensaje_Final = 'Corrida huérfana detectada al reiniciar el runner.'
+                    OUTPUT INSERTED.ID_Corrida
+                    WHERE Estado = 'EJECUTANDO'
+                      AND (
+                          Heartbeat_Ultimo IS NULL
+                          OR DATEDIFF(SECOND, Heartbeat_Ultimo, SYSUTCDATETIME()) > :timeout_seg
+                      )
+                """),
+                {"timeout_seg": timeout_seg},
+            ).fetchall()
+            return [fila[0] for fila in filas]
+    except SQLAlchemyError:
+        log.exception("Error al marcar corridas huérfanas como TIMEOUT")
+        return []
 
 def corrida_fue_cancelada(id_corrida: str) -> bool:
     try:
@@ -195,12 +222,11 @@ def insertar_evento(id_corrida: str, mensaje: str, tipo: TipoEvento = "LOG") -> 
         "id":   id_corrida,
         "tipo": tipo,
         "msg":  mensaje[:4000],
-        "ahora": datetime.now(tz=timezone.utc),
     }
     _sql = text("""
         INSERT INTO Control.Corrida_Evento
             (ID_Corrida, Tipo, Mensaje, Fecha_Evento)
-        VALUES (:id, :tipo, :msg, :ahora)
+        VALUES (:id, :tipo, :msg, SYSUTCDATETIME())
     """)
     for intento in range(2):
         try:
@@ -217,20 +243,18 @@ def insertar_eventos_batch(eventos: list[dict]) -> None:
     """Inserta una lista de eventos (id_corrida, mensaje, tipo) en batch."""
     if not eventos:
         return
-    ahora = datetime.now(tz=timezone.utc)
     params = [
         {
             "id": ev["id_corrida"],
             "tipo": ev.get("tipo", "LOG"),
             "msg": ev["mensaje"][:4000],
-            "ahora": ahora,
         }
         for ev in eventos
     ]
     _sql = text("""
         INSERT INTO Control.Corrida_Evento
             (ID_Corrida, Tipo, Mensaje, Fecha_Evento)
-        VALUES (:id, :tipo, :msg, :ahora)
+        VALUES (:id, :tipo, :msg, SYSUTCDATETIME())
     """)
     for intento in range(2):
         try:
@@ -301,13 +325,12 @@ def insertar_paso(id_corrida: str, nombre_paso: str, orden: int = 1) -> int:
                     INSERT INTO Control.Corrida_Paso
                         (ID_Corrida, Nombre_Paso, Orden, Estado, Fecha_Inicio)
                     OUTPUT INSERTED.ID_Paso
-                    VALUES (:id, :nombre, :orden, 'EJECUTANDO', :ahora)
+                    VALUES (:id, :nombre, :orden, 'EJECUTANDO', SYSUTCDATETIME())
                 """),
                 {
                     "id": id_corrida,
                     "nombre": nombre_paso,
                     "orden": orden,
-                    "ahora": datetime.now(tz=timezone.utc),
                 },
             )
             return resultado.fetchone()[0]
@@ -322,44 +345,97 @@ def cerrar_paso(
     filas_procesadas: int = 0,
     filas_rechazadas: int = 0,
 ) -> None:
-    # PENDIENTE MIGRACIÓN: columnas Filas_Procesadas y Filas_Rechazadas aún no existen.
-    # Una vez aplicado backend/migrations/add_filas_to_corrida_paso.sql, reemplazar
-    # este UPDATE con la versión que incluye:
-    #   SET Filas_Procesadas = :filas_proc, Filas_Rechazadas = :filas_rec
+    """
+    Cierra un paso en Control.Corrida_Paso persistiendo Filas_Procesadas y
+    Filas_Rechazadas (fase72). Si las columnas aún no existen en el servidor
+    (error SQL 207), degrada limpiamente al UPDATE clásico sin romper la corrida.
+    """
+    params = {
+        "estado": estado,
+        "err": (mensaje_error or "")[:1000] if mensaje_error else None,
+        "filas_proc": max(0, int(filas_procesadas or 0)),
+        "filas_rec": max(0, int(filas_rechazadas or 0)),
+        "id": id_paso,
+    }
     try:
         with obtener_engine().begin() as con:
             con.execute(
                 text("""
                     UPDATE Control.Corrida_Paso
-                    SET Estado = :estado, Fecha_Fin = :ahora, Mensaje_Error = :err
+                    SET Estado = :estado,
+                        Fecha_Fin = SYSUTCDATETIME(),
+                        Mensaje_Error = :err,
+                        Filas_Procesadas = :filas_proc,
+                        Filas_Rechazadas = :filas_rec
                     WHERE ID_Paso = :id
                 """),
-                {"estado": estado, "ahora": datetime.now(tz=timezone.utc), "err": mensaje_error, "id": id_paso},
+                params,
             )
-    except SQLAlchemyError:
+    except SQLAlchemyError as exc:
+        if "Invalid column name" in str(exc) or "207" in str(exc):
+            try:
+                with obtener_engine().begin() as con:
+                    con.execute(
+                        text("""
+                            UPDATE Control.Corrida_Paso
+                            SET Estado = :estado, Fecha_Fin = SYSUTCDATETIME(), Mensaje_Error = :err
+                            WHERE ID_Paso = :id
+                        """),
+                        {"estado": estado, "err": params["err"], "id": id_paso},
+                    )
+                return
+            except SQLAlchemyError:
+                pass
         log.warning("No se pudo cerrar paso", extra={"id_paso": id_paso})
 
 def listar_pasos_corrida(id_corrida: str) -> list[dict]:
     try:
         with obtener_engine().connect() as con:
-            filas = con.execute(
-                text("""
-                    SELECT
-                        ID_Paso        AS id_paso,
-                        ID_Corrida     AS id_corrida,
-                        Nombre_Paso    AS nombre_paso,
-                        Orden          AS orden,
-                        Estado         AS estado,
-                        Fecha_Inicio   AS fecha_inicio,
-                        Fecha_Fin      AS fecha_fin,
-                        Mensaje_Error  AS mensaje_error
-                    FROM Control.Corrida_Paso
-                    WHERE ID_Corrida = :id
-                    ORDER BY Orden ASC, ID_Paso ASC
-                """),
-                {"id": id_corrida},
-            ).fetchall()
-            return [dict(fila._mapping) for fila in filas]
+            try:
+                filas = con.execute(
+                    text("""
+                        SELECT
+                            ID_Paso                        AS id_paso,
+                            ID_Corrida                     AS id_corrida,
+                            Nombre_Paso                    AS nombre_paso,
+                            Orden                          AS orden,
+                            Estado                         AS estado,
+                            Fecha_Inicio                   AS fecha_inicio,
+                            Fecha_Fin                      AS fecha_fin,
+                            Mensaje_Error                  AS mensaje_error,
+                            ISNULL(Filas_Procesadas, 0)    AS filas_procesadas,
+                            ISNULL(Filas_Rechazadas, 0)    AS filas_rechazadas
+                        FROM Control.Corrida_Paso
+                        WHERE ID_Corrida = :id
+                        ORDER BY Orden ASC, ID_Paso ASC
+                    """),
+                    {"id": id_corrida},
+                ).fetchall()
+                return [dict(fila._mapping) for fila in filas]
+            except SQLAlchemyError as exc:
+                if "Invalid column name" not in str(exc) and "207" not in str(exc):
+                    raise
+                filas = con.execute(
+                    text("""
+                        SELECT
+                            ID_Paso        AS id_paso,
+                            ID_Corrida     AS id_corrida,
+                            Nombre_Paso    AS nombre_paso,
+                            Orden          AS orden,
+                            Estado         AS estado,
+                            Fecha_Inicio   AS fecha_inicio,
+                            Fecha_Fin      AS fecha_fin,
+                            Mensaje_Error  AS mensaje_error
+                        FROM Control.Corrida_Paso
+                        WHERE ID_Corrida = :id
+                        ORDER BY Orden ASC, ID_Paso ASC
+                    """),
+                    {"id": id_corrida},
+                ).fetchall()
+                return [
+                    {**dict(fila._mapping), "filas_procesadas": 0, "filas_rechazadas": 0}
+                    for fila in filas
+                ]
     except SQLAlchemyError:
         log.exception("Error al listar pasos de corrida", extra={"id_corrida": id_corrida})
         raise ErrorBaseDatos()
@@ -372,7 +448,7 @@ def solicitar_cancelacion(id_corrida: str, solicitado_por: str) -> bool:
                     UPDATE Control.Corrida
                     SET Estado = 'CANCELADO',
                         Mensaje_Final = :msg,
-                        Fecha_Fin = GETDATE()
+                        Fecha_Fin = SYSUTCDATETIME()
                     WHERE ID_Corrida = :id
                       AND Estado IN ('PENDIENTE', 'EJECUTANDO')
                 """),
@@ -410,3 +486,36 @@ def obtener_resumen_control_plane() -> dict:
     except SQLAlchemyError:
         log.exception("Error al consultar resumen del control-plane")
         raise ErrorBaseDatos()
+
+
+def ejecutar_purga_historial_control(
+    dias_eventos: int = 90,
+    dias_comandos: int = 180,
+    dias_corridas: int = 365,
+) -> dict | None:
+    """
+    Ejecuta Control.sp_Purgar_Historial_Control para mantener acotado el
+    crecimiento del historial de Control.*. Degrada limpiamente si el SP aún
+    no existe (error SQL 2812).
+    """
+    try:
+        with obtener_engine().begin() as con:
+            fila = con.execute(
+                text("""
+                    EXEC Control.sp_Purgar_Historial_Control
+                        @Dias_Eventos = :dias_eventos,
+                        @Dias_Comandos = :dias_comandos,
+                        @Dias_Corridas = :dias_corridas
+                """),
+                {
+                    "dias_eventos": int(dias_eventos),
+                    "dias_comandos": int(dias_comandos),
+                    "dias_corridas": int(dias_corridas),
+                },
+            ).fetchone()
+            return dict(fila._mapping) if fila else {}
+    except SQLAlchemyError as exc:
+        if "Could not find stored procedure" in str(exc) or "2812" in str(exc):
+            return None
+        log.warning("[PURGA] No se pudo ejecutar Control.sp_Purgar_Historial_Control", exc_info=True)
+        return None

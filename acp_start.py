@@ -4,9 +4,11 @@ Doble clic en INICIAR ACP.bat o ejecutar: python acp_start.py
 """
 
 import argparse
+from collections import deque
 import subprocess
 import sys
 import os
+import threading
 import time
 
 import signal
@@ -33,9 +35,20 @@ BASE = Path(__file__).resolve().parent
 SERVICIOS = []
 
 
+def _python_para_subprocesos() -> str:
+    """Usa python.exe del .venv incluso si el lanzador arrancó con pythonw.exe."""
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe":
+        candidato = exe.with_name("python.exe")
+        if candidato.exists():
+            return str(candidato)
+    return sys.executable
+
+
 def construir_servicios(config):
     """API y runner comparten Python, .env y dependencias; siguen aislados por proceso."""
-    command = [sys.executable, '-m', 'uvicorn', 'main:aplicacion',
+    python_exe = _python_para_subprocesos()
+    command = [python_exe, '-m', 'uvicorn', 'main:aplicacion',
                '--host', config.host, '--port', str(config.puerto)]
     if config.reload:
         command.append('--reload')
@@ -55,7 +68,7 @@ def construir_servicios(config):
             raise ValueError('ACP_RUNNER_ACTIVO requiere configurar una conexión SQL Server real.')
         services.append({
             'nombre': 'Runner ETL', 'icono': '⚡', 'color': YELLOW,
-            'cmd': [sys.executable, '-m', 'runner.runner'],
+            'cmd': [python_exe, '-m', 'runner.runner'],
             'cwd': BASE / 'backend', 'health': None, 'url': None,
             'log': BASE / 'backend/logs/runner.stdout.log',
             'puerto': None, 'proceso': None,
@@ -92,7 +105,7 @@ def log(msg, nivel="INFO"):
 
 
 def _crear_log_rotativo(ruta: Path):
-    """Retorna un RotatingFileHandler para redirigir stdout/stderr del subproceso."""
+    """Retorna un RotatingFileHandler real para emitir líneas rotadas por tamaño."""
     ruta.parent.mkdir(parents=True, exist_ok=True)
     handler = logging.handlers.RotatingFileHandler(
         filename=ruta,
@@ -100,7 +113,37 @@ def _crear_log_rotativo(ruta: Path):
         backupCount=10,
         encoding="utf-8",
     )
+    handler.setFormatter(logging.Formatter("%(message)s"))
     return handler
+
+
+def _bombear_salida_a_log(stream, handler: logging.handlers.RotatingFileHandler) -> None:
+    """
+    Lee líneas del stdout/stderr del subproceso y las emite a través de
+    RotatingFileHandler.emit() para que la rotación por tamaño (50 MB) sí ocurra.
+    """
+    try:
+        if stream is None:
+            return
+        for linea in stream:
+            record = logging.LogRecord(
+                name="acp_proc",
+                level=logging.INFO,
+                pathname="",
+                lineno=0,
+                msg=linea.rstrip("\r\n"),
+                args=(),
+                exc_info=None,
+            )
+            handler.emit(record)
+    except Exception:
+        pass
+    finally:
+        try:
+            if stream is not None:
+                stream.close()
+        except Exception:
+            pass
 
 
 # Logger del propio lanzador (separado de los subprocesos)
@@ -161,21 +204,43 @@ def iniciar_servicio(svc: dict) -> bool:
 
     log(f"Iniciando  {color}{nombre}{RESET} ...", "INFO")
 
-    # Abre el archivo de log con rotación (50 MB, 10 backups).
-    # subprocess necesita un file object con fileno(), así que abrimos el
-    # archivo subyacente del handler directamente.
+    # Abre el archivo de log con rotación real (50 MB, 10 backups) vía hilo lector.
     rot_handler = _crear_log_rotativo(svc["log"])
-    rot_handler.stream.write(f"\n{'='*60}\n[{datetime.now()}] INICIO\n{'='*60}\n")
-    rot_handler.stream.flush()
-    log_file = rot_handler.stream
+    rot_handler.emit(
+        logging.LogRecord(
+            name="acp_proc",
+            level=logging.INFO,
+            pathname="",
+            lineno=0,
+            msg=f"\n{'='*60}\n[{datetime.now()}] INICIO\n{'='*60}",
+            args=(),
+            exc_info=None,
+        )
+    )
+
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+        if hasattr(subprocess, "CREATE_NO_WINDOW") and Path(sys.executable).name.lower() == "pythonw.exe":
+            creationflags |= subprocess.CREATE_NO_WINDOW
 
     proc = subprocess.Popen(
         svc["cmd"],
         cwd=str(svc["cwd"]),
-        stdout=log_file,
-        stderr=log_file,
-        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creationflags,
     )
+    hilo_log = threading.Thread(
+        target=_bombear_salida_a_log,
+        args=(proc.stdout, rot_handler),
+        daemon=True,
+        name=f"log-{nombre.lower().replace(' ', '-')}",
+    )
+    hilo_log.start()
     svc["proceso"] = proc
     PROCESOS_ACTIVOS.append((proc, rot_handler))
     return True
@@ -259,14 +324,26 @@ def detener_todo():
         try:
             if proc.poll() is None:
                 if sys.platform == 'win32':
-                    proc.send_signal(signal.CTRL_BREAK_EVENT)
+                    try:
+                        proc.send_signal(signal.CTRL_BREAK_EVENT)
+                    except OSError:
+                        proc.terminate()
                 else:
                     proc.terminate()
                 try:
-                    proc.wait(timeout=5)
+                    proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                    if sys.platform == 'win32':
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=10,
+                            check=False,
+                        )
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
         finally:
             handler.close()
     if owned:
@@ -323,8 +400,7 @@ def mostrar_logs(lineas: int = 15):
         if svc["log"].exists():
             try:
                 with open(svc["log"], encoding="utf-8", errors="replace") as f:
-                    todas = f.readlines()
-                    for l in todas[-lineas:]:
+                    for l in deque(f, maxlen=lineas):
                         print(f"  {DIM}{l.rstrip()}{RESET}")
             except Exception as e:
                 print(f"  {RED}Error leyendo log: {e}{RESET}")
@@ -356,7 +432,11 @@ def main():
     parser.add_argument('--comprobar', action='store_true', help='Arrancar, comprobar y cerrar los servicios propios')
     parser.add_argument('--sin-interaccion', action='store_true', help='Mantener servicios activos sin menú')
     args = parser.parse_args()
-    if sys.platform == 'win32':
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, 'w', encoding='utf-8')
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, 'w', encoding='utf-8')
+    if sys.platform == 'win32' and hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
     if sys.prefix == sys.base_prefix:
         python = BASE / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')

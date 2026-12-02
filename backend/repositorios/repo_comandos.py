@@ -5,7 +5,6 @@ Cola de comandos asíncronos para el runner ETL (Control.Comando_Ejecucion).
 """
 
 from __future__ import annotations
-from datetime import datetime, timezone
 from typing import Literal
 
 from sqlalchemy import text
@@ -38,7 +37,7 @@ def encolar_comando(
                     OUTPUT INSERTED.ID_Comando
                     VALUES
                         (:corrida, :tipo, :usuario, :comentario,
-                         :max_ret, :timeout, 'PENDIENTE', :ahora)
+                         :max_ret, :timeout, 'PENDIENTE', SYSUTCDATETIME())
                 """),
                 {
                     "corrida":    id_corrida,
@@ -47,7 +46,6 @@ def encolar_comando(
                     "comentario": comentario,
                     "max_ret":    max_reintentos,
                     "timeout":    timeout_seg,
-                    "ahora":      datetime.now(tz=timezone.utc),
                 },
             )
             return resultado.fetchone()[0]
@@ -67,7 +65,7 @@ def tomar_comando_pendiente() -> dict | None:
                     --
                     -- Índice recomendado para evitar contención en alta concurrencia:
                     -- CREATE INDEX IX_Comando_Estado_Fecha
-                    --     ON Control.Comando_Ejecucion (Estado_Cmd, Fecha_Solicitud ASC)
+                    --     ON Control.Comando_Ejecucion (Estado_Cmd, Fecha_Comando ASC)
                     --     WHERE Estado_Cmd = 'PENDIENTE';
                     ;WITH siguiente AS (
                         SELECT TOP (1)
@@ -78,7 +76,7 @@ def tomar_comando_pendiente() -> dict | None:
                         ORDER BY Fecha_Comando ASC, ID_Comando ASC
                     )
                     UPDATE ce
-                    SET Estado_Cmd = 'PROCESANDO', Fecha_Proceso = GETDATE()
+                    SET Estado_Cmd = 'PROCESANDO', Fecha_Proceso = SYSUTCDATETIME()
                     OUTPUT
                         INSERTED.ID_Comando,
                         INSERTED.ID_Corrida,
@@ -110,3 +108,77 @@ def marcar_comando(id_comando: int, estado: EstadoComando, mensaje: str | None =
             )
     except SQLAlchemyError:
         log.warning("No se pudo marcar comando", extra={"id_comando": id_comando})
+
+def reencolar_comando(id_comando: int, mensaje: str | None = None) -> None:
+    """
+    Devuelve un comando tomado (PROCESANDO) a estado PENDIENTE cuando el lock
+    está ocupado por otra corrida, preservando semántica FIFO de cola.
+    """
+    try:
+        with obtener_engine().begin() as con:
+            con.execute(
+                text("""
+                    UPDATE Control.Comando_Ejecucion
+                    SET Estado_Cmd = 'PENDIENTE',
+                        Fecha_Proceso = NULL,
+                        Mensaje_Error = :msg
+                    WHERE ID_Comando = :id AND Estado_Cmd = 'PROCESANDO'
+                """),
+                {"id": id_comando, "msg": mensaje},
+            )
+    except SQLAlchemyError:
+        log.warning("No se pudo reencolar comando", extra={"id_comando": id_comando})
+
+def recuperar_comandos_huerfanos(timeout_seg: int = 120) -> int:
+    """
+    Reconcilia comandos atascados en PROCESANDO tras una caída del runner:
+      - Si su corrida ya terminó (OK/CANCELADO) → PROCESADO
+      - Si su corrida falló/expiró (ERROR/TIMEOUT) → ERROR_COLA
+      - Si su corrida sigue PENDIENTE (caída entre pick y arranque) → PENDIENTE
+    Retorna la cantidad total de comandos reconciliados.
+    """
+    reconciliados = 0
+    try:
+        with obtener_engine().begin() as con:
+            r_terminados = con.execute(
+                text("""
+                    UPDATE ce
+                    SET ce.Estado_Cmd = CASE
+                            WHEN c.Estado IN ('OK', 'CANCELADO') THEN 'PROCESADO'
+                            ELSE 'ERROR_COLA'
+                        END,
+                        ce.Mensaje_Error = COALESCE(
+                            ce.Mensaje_Error,
+                            'Comando huérfano reconciliado al reiniciar el runner.'
+                        )
+                    FROM Control.Comando_Ejecucion ce
+                    INNER JOIN Control.Corrida c
+                        ON c.ID_Corrida = ce.ID_Corrida
+                    WHERE ce.Estado_Cmd = 'PROCESANDO'
+                      AND c.Estado IN ('OK', 'ERROR', 'CANCELADO', 'TIMEOUT')
+                """)
+            ).rowcount
+            reconciliados += max(0, r_terminados or 0)
+
+            r_reencolados = con.execute(
+                text("""
+                    UPDATE ce
+                    SET ce.Estado_Cmd = 'PENDIENTE',
+                        ce.Fecha_Proceso = NULL,
+                        ce.Mensaje_Error = 'Reencolado automáticamente tras reinicio del runner.'
+                    FROM Control.Comando_Ejecucion ce
+                    INNER JOIN Control.Corrida c
+                        ON c.ID_Corrida = ce.ID_Corrida
+                    WHERE ce.Estado_Cmd = 'PROCESANDO'
+                      AND c.Estado = 'PENDIENTE'
+                      AND (
+                          ce.Fecha_Proceso IS NULL
+                          OR DATEDIFF(SECOND, ce.Fecha_Proceso, SYSUTCDATETIME()) > :timeout_seg
+                      )
+                """),
+                {"timeout_seg": timeout_seg},
+            ).rowcount
+            reconciliados += max(0, r_reencolados or 0)
+    except SQLAlchemyError:
+        log.warning("[COLA] Error al recuperar comandos huérfanos", exc_info=True)
+    return reconciliados
