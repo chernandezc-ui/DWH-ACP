@@ -15,7 +15,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy import text
 
 from utils.contexto_transaccional import ContextoTransaccionalETL
-from utils.fechas import obtener_id_tiempo, parsear_fecha
+from utils.fechas import obtener_id_tiempo, parsear_fecha, parsear_serie_fechas
 from mdm.lookup import obtener_id_estado_fenologico
 from mdm.homologador import homologar_columna
 from silver.facts._base_processor import BaseFactProcessor
@@ -150,13 +150,64 @@ def _extraer_estados_desde_fila(fila) -> list[tuple[str, int]]:
     return estados
 
 
+MAPEO_DUAL_ESTADOS: dict[str, list[str]] = {
+    'Boton Floral': ['BotonesFlorales_Raw', 'Botones_Florales_Raw'],
+    'Flor': ['Flores_Raw'],
+    'Pequena': ['BayasPequenas_Raw', 'Bayas_Pequenas_Raw'],
+    'Verde': ['BayasGrandes_Raw', 'Bayas_Grandes_Verdes_Raw'],
+    'Inicio F1': ['Fase1_Raw'],
+    'Inicio F2': ['Fase2_Raw'],
+    'Crema': ['BayasCremas_Raw', 'Bayas_Cremas_Raw'],
+    'Madura': ['BayasMaduras_Raw', 'Bayas_Maduras_Raw'],
+    'Cosechable': ['BayasCosechables_Raw', 'Bayas_Cosechables_Raw'],
+    'Yema Hinchada': [
+        'YemasActivadas_Raw',
+        'Yemas_Activadas_Raw',
+        'YemasHinchadas_Raw',
+        'Yemas_Hinchadas_Raw',
+        'Yema_Hinchada_Raw',
+    ],
+}
+
+
+def _extraer_de_valores_raw_vectorizado(
+    serie_valores: pd.Series,
+    mask_faltantes: pd.Series,
+    claves: list[str],
+) -> pd.Series:
+    """Extrae el primer valor no vacío de `claves` desde `Valores_Raw` solo en filas faltantes."""
+    resultado = pd.Series(pd.NA, index=serie_valores.index, dtype='string')
+    if not mask_faltantes.any() or not claves:
+        return resultado
+
+    sub = serie_valores.loc[mask_faltantes]
+    sub_no_nulo = sub.dropna()
+    if sub_no_nulo.empty:
+        return resultado
+
+    pendiente = pd.Series(True, index=sub_no_nulo.index)
+    for clave in claves:
+        if not pendiente.any():
+            break
+        patron = rf'(?:^|\|\s*){re.escape(clave)}\s*=\s*([^|]*)'
+        extraido = sub_no_nulo.loc[pendiente].str.extract(patron, expand=False)
+        extraido = extraido.str.strip()
+        valido = extraido.notna() & (~extraido.str.lower().isin(['', 'none', 'nan', 'null']))
+        if valido.any():
+            idx_val = extraido.index[valido]
+            resultado.loc[idx_val] = extraido.loc[idx_val]
+            pendiente.loc[idx_val] = False
+
+    return resultado
+
+
 class ProcesadorConteoFenologico(BaseFactProcessor):
     def __init__(self, engine: Engine):
         super().__init__(engine, TABLA_ORIGEN, TABLA_DESTINO, columna_id='ID_Conteo_Fruta')
         self.columnas_clave_unica = ['ID_Geografia', 'ID_Tiempo', 'ID_Variedad', 'ID_Estado_Fenologico', 'Punto']
         self.columna_tiebreaker_timestamp = 'Fecha_Registro'
 
-    def _construir_payload(self, df: pd.DataFrame) -> list[dict]:
+    def _construir_payload(self, df: pd.DataFrame) -> pd.DataFrame:
         # Pre-vectorización: castea columnas numéricas a float (NaN-aware),
         # evitando que 'nan' literal contamine los inserts a temp tables.
         cols_num = ('Punto_Raw', 'PlantasProductivas_Raw', 'PlantasNoProductivas_Raw',
@@ -171,14 +222,21 @@ class ProcesadorConteoFenologico(BaseFactProcessor):
         # 1. Filtrar evaluaciones compatibles vectorialmente
         mask_compat = df['Tipo_Evaluacion_Raw'].map(_es_evaluacion_compatible_con_conteo)
         df_incompat = df[~mask_compat]
-        for idx, r in df_incompat.iterrows():
-            id_orig = int(r['ID_Conteo_Fruta'])
-            tipo_eval = r.get('Tipo_Evaluacion_Raw')
-            self.registrar_rechazo(id_orig, 'Tipo_Evaluacion_Raw', tipo_eval, 'Evaluacion no compatible con Fact_Conteo_Fenologico')
+        if not df_incompat.empty:
+            for id_orig, tipo_eval in zip(
+                df_incompat['ID_Conteo_Fruta'].tolist(),
+                df_incompat['Tipo_Evaluacion_Raw'].tolist(),
+            ):
+                self.registrar_rechazo(
+                    int(id_orig),
+                    'Tipo_Evaluacion_Raw',
+                    tipo_eval,
+                    'Evaluacion no compatible con Fact_Conteo_Fenologico',
+                )
 
         df_compat = df[mask_compat]
         if df_compat.empty:
-            return []
+            return pd.DataFrame()
 
         # 2. Resolver dimensiones en batch
         df_resolved = self.resolver_dimensiones_batch(
@@ -195,88 +253,218 @@ class ProcesadorConteoFenologico(BaseFactProcessor):
         )
 
         if df_resolved.empty:
-            return []
+            return pd.DataFrame()
 
-        payload = []
-        cache_estado: dict = {}
-        for idx, r in df_resolved.iterrows():
-            id_origen = int(r['ID_Conteo_Fruta'])
-            valores_dict = None
+        df_resolved = df_resolved.reset_index(drop=True)
+        serie_valores_raw = (
+            df_resolved['Valores_Raw'].astype('string')
+            if 'Valores_Raw' in df_resolved.columns
+            else pd.Series(pd.NA, index=df_resolved.index, dtype='string')
+        )
 
-            estados_cantidades = _extraer_estados_desde_fila(r)
-            if not estados_cantidades:
-                self.registrar_rechazo(id_origen, 'Valores_Raw', r.get('Valores_Raw'), 'No se encontraron estados fenologicos/cantidades en fila')
-                continue
+        # 3. Extraer Plantas_Productivas, Plantas_No_Productivas, Punto y Fecha_Registro vectorialmente
+        def _extraer_entero_nulo(col_fisica: str, claves_fallback: list[str]) -> pd.Series:
+            serie = (
+                pd.to_numeric(df_resolved[col_fisica], errors='coerce')
+                if col_fisica in df_resolved.columns
+                else pd.Series(float('nan'), index=df_resolved.index, dtype='float64')
+            )
+            faltantes = serie.isna()
+            if faltantes.any():
+                fb = _extraer_de_valores_raw_vectorizado(serie_valores_raw, faltantes, claves_fallback)
+                fb_num = pd.to_numeric(fb, errors='coerce')
+                serie = serie.where(~faltantes, fb_num)
+            return serie.round(0).astype('Int64')
 
-            # Extracción robusta de Plantas_Productivas y Plantas_No_Productivas
-            plantas_prod_val = None
-            if 'PlantasProductivas_Raw' in r and r.get('PlantasProductivas_Raw') is not None and str(r.get('PlantasProductivas_Raw')).strip() != '':
-                plantas_prod_val = r.get('PlantasProductivas_Raw')
-            else:
-                valores_dict = _parsear_valores_raw(r.get('Valores_Raw'))
-                plantas_prod_val = valores_dict.get('PlantasProductivas_Raw') or valores_dict.get('Plantas_Productivas') or valores_dict.get('PlantasProductivas')
+        plantas_prod = _extraer_entero_nulo(
+            'PlantasProductivas_Raw',
+            ['PlantasProductivas_Raw', 'Plantas_Productivas', 'PlantasProductivas'],
+        )
+        plantas_noprod = _extraer_entero_nulo(
+            'PlantasNoProductivas_Raw',
+            ['PlantasNoProductivas_Raw', 'Plantas_No_Productivas', 'PlantasNoProductivas'],
+        )
+        punto = _extraer_entero_nulo('Punto_Raw', ['Punto_Raw', 'Punto']).fillna(0).astype('int64')
+        fecha_registro = (
+            parsear_serie_fechas(df_resolved['Fecha_Registro_Raw'])
+            if 'Fecha_Registro_Raw' in df_resolved.columns
+            else pd.Series(pd.NaT, index=df_resolved.index, dtype='datetime64[ns]')
+        )
 
-            plantas_noprod_val = None
-            if 'PlantasNoProductivas_Raw' in r and r.get('PlantasNoProductivas_Raw') is not None and str(r.get('PlantasNoProductivas_Raw')).strip() != '':
-                plantas_noprod_val = r.get('PlantasNoProductivas_Raw')
-            else:
-                if valores_dict is None:
-                    valores_dict = _parsear_valores_raw(r.get('Valores_Raw'))
-                plantas_noprod_val = valores_dict.get('PlantasNoProductivas_Raw') or valores_dict.get('Plantas_No_Productivas') or valores_dict.get('PlantasNoProductivas')
+        base_df = pd.DataFrame({
+            'ID_Geografia': df_resolved['ID_Geografia'],
+            '_id_modulo_catalogo': df_resolved['_id_modulo_catalogo'],
+            'ID_Tiempo': df_resolved['ID_Tiempo'].astype('int64'),
+            'ID_Variedad': df_resolved['ID_Variedad'].astype('int64'),
+            'ID_Personal': df_resolved['ID_Personal'].astype('int64'),
+            'Plantas_Productivas': plantas_prod,
+            'Plantas_No_Productivas': plantas_noprod,
+            'Punto': punto,
+            'Fecha_Evento': df_resolved['Fecha_Evento_dt'],
+            'Fecha_Registro': fecha_registro,
+            'id_origen_rastreo': df_resolved['ID_Conteo_Fruta'].astype('int64'),
+        }, index=df_resolved.index)
 
-            plantas_productivas = _a_entero_nulo(plantas_prod_val)
-            plantas_no_productivas = _a_entero_nulo(plantas_noprod_val)
+        # 4. Separar layout largo vs layout ancho y expandir con pd.melt()
+        tiene_estado = (
+            df_resolved['Estado_Raw'].notna()
+            & (df_resolved['Estado_Raw'].astype('string').str.strip() != '')
+            if 'Estado_Raw' in df_resolved.columns
+            else pd.Series(False, index=df_resolved.index)
+        )
+        tiene_cant_largo = (
+            df_resolved['Cantidad_Organos_Raw'].notna()
+            if 'Cantidad_Organos_Raw' in df_resolved.columns
+            else pd.Series(False, index=df_resolved.index)
+        )
+        mask_largo = tiene_estado & tiene_cant_largo
 
-            punto_val = _a_entero_nulo(r.get('Punto_Raw'))
-            if punto_val is None:
-                if valores_dict is None:
-                    valores_dict = _parsear_valores_raw(r.get('Valores_Raw'))
-                punto_val = _a_entero_nulo(valores_dict.get('Punto_Raw') or valores_dict.get('Punto'))
-            if punto_val is None:
-                punto_val = 0
-            fecha_registro = parsear_fecha(r.get('Fecha_Registro_Raw'))
+        partes_expandidas: list[pd.DataFrame] = []
 
-            filas_expandidas = 0
-            for estado_raw, cantidad in estados_cantidades:
-                if estado_raw in cache_estado:
-                    id_estado = cache_estado[estado_raw]
-                else:
-                    id_estado = obtener_id_estado_fenologico(estado_raw, self.engine)
-                    cache_estado[estado_raw] = id_estado
-                if not id_estado:
-                    self.resumen['cuarentena'].append({
-                        'columna': 'Estado_Raw',
-                        'valor': estado_raw,
-                        'motivo': 'Estado fenologico no reconocido',
-                        'severidad': 'ALTO',
-                        'id_registro_origen': id_origen,
-                    })
-                    continue
+        if mask_largo.any():
+            df_largo = base_df.loc[mask_largo].copy()
+            df_largo['_estado_raw'] = df_resolved.loc[mask_largo, 'Estado_Raw'].astype('string').str.strip()
+            df_largo['Cantidad_Organos'] = (
+                pd.to_numeric(df_resolved.loc[mask_largo, 'Cantidad_Organos_Raw'], errors='coerce')
+                .fillna(0)
+                .astype('int64')
+            )
+            partes_expandidas.append(df_largo)
 
-                payload.append({
-                    'ID_Geografia':           r['ID_Geografia'],
-                    '_id_modulo_catalogo':    r['_id_modulo_catalogo'],
-                    'ID_Tiempo':              int(r['ID_Tiempo']),
-                    'ID_Variedad':            int(r['ID_Variedad']),
-                    'ID_Personal':            int(r['ID_Personal']),
-                    'ID_Estado_Fenologico':   id_estado,
-                    'Cantidad_Organos':       cantidad,
-                    'Plantas_Productivas':    plantas_productivas,
-                    'Plantas_No_Productivas': plantas_no_productivas,
-                    'Punto':                  punto_val,
-                    'Fecha_Evento':           r['Fecha_Evento_dt'],
-                    'Fecha_Registro':         fecha_registro,
-                    'Estado_DQ':              'OK',
-                    'id_origen_rastreo':      id_origen,
+        mask_ancho = ~mask_largo
+        if mask_ancho.any():
+            df_ancho_src = df_resolved.loc[mask_ancho]
+            sv_ancho = serie_valores_raw.loc[mask_ancho]
+            ancho_estados: dict[str, pd.Series] = {}
+
+            for nombre_estado, claves in MAPEO_DUAL_ESTADOS.items():
+                serie_val = pd.Series(float('nan'), index=df_ancho_src.index, dtype='float64')
+                for col_fisica in claves:
+                    if col_fisica in df_ancho_src.columns:
+                        cand = pd.to_numeric(df_ancho_src[col_fisica], errors='coerce')
+                        serie_val = serie_val.where(serie_val.notna(), cand)
+
+                faltantes = serie_val.isna()
+                if faltantes.any():
+                    fb = _extraer_de_valores_raw_vectorizado(sv_ancho, faltantes, claves)
+                    presente_fb = fb.notna()
+                    if presente_fb.any():
+                        fb_num = pd.to_numeric(fb.loc[presente_fb], errors='coerce').fillna(0.0)
+                        serie_val.loc[presente_fb] = fb_num
+
+                ancho_estados[nombre_estado] = serie_val
+
+            df_ancho_con_estados = pd.concat(
+                [base_df.loc[mask_ancho], pd.DataFrame(ancho_estados, index=df_ancho_src.index)],
+                axis=1,
+            )
+            cols_base = list(base_df.columns)
+            cols_estados = list(MAPEO_DUAL_ESTADOS.keys())
+            df_melted = pd.melt(
+                df_ancho_con_estados,
+                id_vars=cols_base,
+                value_vars=cols_estados,
+                var_name='_estado_raw',
+                value_name='Cantidad_Organos',
+            )
+            df_melted = df_melted[df_melted['Cantidad_Organos'].notna()].copy()
+            if not df_melted.empty:
+                df_melted['Cantidad_Organos'] = df_melted['Cantidad_Organos'].astype('int64')
+                partes_expandidas.append(df_melted)
+
+        if not partes_expandidas:
+            for id_orig, val_raw in zip(
+                df_resolved['ID_Conteo_Fruta'].tolist(),
+                serie_valores_raw.tolist(),
+            ):
+                self.registrar_rechazo(
+                    int(id_orig),
+                    'Valores_Raw',
+                    None if pd.isna(val_raw) else str(val_raw),
+                    'No se encontraron estados fenologicos/cantidades en fila',
+                )
+            return pd.DataFrame()
+
+        df_expandido = (
+            partes_expandidas[0]
+            if len(partes_expandidas) == 1
+            else pd.concat(partes_expandidas, ignore_index=True)
+        )
+
+        # Registrar rechazos de filas de df_resolved que no generaron ningún estado
+        ids_con_estado = set(df_expandido['id_origen_rastreo'].unique().tolist())
+        mask_sin_estado = ~df_resolved['ID_Conteo_Fruta'].astype('int64').isin(ids_con_estado)
+        if mask_sin_estado.any():
+            for id_orig, val_raw in zip(
+                df_resolved.loc[mask_sin_estado, 'ID_Conteo_Fruta'].tolist(),
+                serie_valores_raw.loc[mask_sin_estado].tolist(),
+            ):
+                self.registrar_rechazo(
+                    int(id_orig),
+                    'Valores_Raw',
+                    None if pd.isna(val_raw) else str(val_raw),
+                    'No se encontraron estados fenologicos/cantidades en fila',
+                )
+
+        # 5. Resolver ID_Estado_Fenologico una sola vez por estado único (~10 llamadas)
+        estados_unicos = df_expandido['_estado_raw'].dropna().unique().tolist()
+        cache_estado = {
+            est: obtener_id_estado_fenologico(est, self.engine)
+            for est in estados_unicos
+        }
+        df_expandido['ID_Estado_Fenologico'] = df_expandido['_estado_raw'].map(cache_estado)
+
+        mask_estado_invalido = df_expandido['ID_Estado_Fenologico'].isna()
+        if mask_estado_invalido.any():
+            for est_raw, id_orig in zip(
+                df_expandido.loc[mask_estado_invalido, '_estado_raw'].tolist(),
+                df_expandido.loc[mask_estado_invalido, 'id_origen_rastreo'].tolist(),
+            ):
+                self.resumen['cuarentena'].append({
+                    'columna': 'Estado_Raw',
+                    'valor': est_raw,
+                    'motivo': 'Estado fenologico no reconocido',
+                    'severidad': 'ALTO',
+                    'id_registro_origen': int(id_orig),
                 })
-                filas_expandidas += 1
 
-            if filas_expandidas > 0:
-                self.ids_procesados.append(id_origen)
-            else:
-                self.registrar_rechazo(id_origen, 'Estado_Raw', None, 'Ningún estado fenologico reconocido en la fila')
+        df_valido = df_expandido[~mask_estado_invalido].copy()
+        ids_validos = set(df_valido['id_origen_rastreo'].unique().tolist()) if not df_valido.empty else set()
 
-        return payload
+        # Filas que tenían estados pero ninguno fue reconocido
+        ids_perdidos = ids_con_estado - ids_validos
+        for id_orig in ids_perdidos:
+            self.registrar_rechazo(
+                int(id_orig),
+                'Estado_Raw',
+                None,
+                'Ningún estado fenologico reconocido en la fila',
+            )
+
+        if df_valido.empty:
+            return pd.DataFrame()
+
+        self.ids_procesados.extend(int(i) for i in ids_validos)
+        df_valido['ID_Estado_Fenologico'] = df_valido['ID_Estado_Fenologico'].astype('int64')
+        df_valido['Estado_DQ'] = 'OK'
+
+        cols_salida = [
+            'ID_Geografia',
+            '_id_modulo_catalogo',
+            'ID_Tiempo',
+            'ID_Variedad',
+            'ID_Personal',
+            'ID_Estado_Fenologico',
+            'Cantidad_Organos',
+            'Plantas_Productivas',
+            'Plantas_No_Productivas',
+            'Punto',
+            'Fecha_Evento',
+            'Fecha_Registro',
+            'Estado_DQ',
+            'id_origen_rastreo',
+        ]
+        return df_valido[cols_salida].reset_index(drop=True)
 
 
 def cargar_fact_conteo_fenologico(engine: Engine) -> dict:

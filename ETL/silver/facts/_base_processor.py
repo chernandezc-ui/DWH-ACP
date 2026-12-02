@@ -402,6 +402,210 @@ class BaseFactProcessor:
             return "NVARCHAR(4000)"
         return "NVARCHAR(MAX)"
 
+    def _inferir_tipo_columna_serie(self, serie: pd.Series) -> str:
+        """Infiere el tipo SQL Server desde un pd.Series sin escanear dicts en Python."""
+        import datetime
+        import numpy as np
+
+        if pd.api.types.is_bool_dtype(serie):
+            return "BIT"
+        if pd.api.types.is_integer_dtype(serie):
+            return "BIGINT"
+        if pd.api.types.is_float_dtype(serie):
+            return "FLOAT"
+        if pd.api.types.is_datetime64_any_dtype(serie):
+            return "DATETIME2"
+
+        no_nulos = serie.dropna()
+        if no_nulos.empty:
+            return "NVARCHAR(100)"
+
+        primero = no_nulos.iloc[0]
+        if isinstance(primero, (bool, np.bool_)):
+            return "BIT"
+        if isinstance(primero, (int, np.integer)):
+            return "BIGINT"
+        if isinstance(primero, (float, np.floating)):
+            return "FLOAT"
+        if isinstance(primero, (datetime.date, datetime.datetime, pd.Timestamp)):
+            return "DATETIME2"
+
+        max_len = int(no_nulos.astype(str).str.len().max() or 0)
+        if max_len <= 50:
+            return "NVARCHAR(100)"
+        if max_len <= 250:
+            return "NVARCHAR(500)"
+        if max_len <= 1000:
+            return "NVARCHAR(2000)"
+        if max_len <= 3500:
+            return "NVARCHAR(4000)"
+        return "NVARCHAR(MAX)"
+
+    @staticmethod
+    def _serie_a_lista_python(serie: pd.Series) -> list:
+        """Convierte una columna de DataFrame a lista de tipos nativos Python apta para pyodbc."""
+        import numpy as np
+
+        if pd.api.types.is_datetime64_any_dtype(serie):
+            arr = serie.dt.to_pydatetime()
+            if not serie.isna().any():
+                return arr.tolist()
+            na_mask = serie.isna().to_numpy()
+            return [None if na_mask[i] else arr[i] for i in range(len(arr))]
+
+        if pd.api.types.is_bool_dtype(serie):
+            if not serie.isna().any():
+                return serie.tolist()
+            return [None if pd.isna(v) else bool(v) for v in serie.tolist()]
+
+        if pd.api.types.is_integer_dtype(serie):
+            if isinstance(serie.dtype, np.dtype) and serie.dtype.kind in ('i', 'u'):
+                return serie.tolist()
+            return [None if pd.isna(v) else int(v) for v in serie.tolist()]
+
+        if pd.api.types.is_float_dtype(serie):
+            return [None if (v != v) else float(v) for v in serie.tolist()]
+
+        vals = serie.where(serie.notna(), None).tolist()
+        if pd.api.types.is_string_dtype(serie) and serie.dtype != object:
+            return vals
+
+        out = []
+        for v in vals:
+            if v is None:
+                out.append(None)
+            elif isinstance(v, pd.Timestamp):
+                out.append(v.to_pydatetime())
+            elif isinstance(v, np.integer):
+                out.append(int(v))
+            elif isinstance(v, np.floating):
+                out.append(None if (v != v) else float(v))
+            elif isinstance(v, np.bool_):
+                out.append(bool(v))
+            else:
+                out.append(v)
+        return out
+
+    def _inyectar_id_campana_df(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Inyecta ID_Campana vectorialmente resolviendo solo combinaciones únicas."""
+        if 'ID_Campana' in df.columns and not df['ID_Campana'].isna().any():
+            return df
+
+        from mdm.lookup import obtener_id_campana
+
+        col_fecha = next(
+            (c for c in ('Fecha_Evento', 'Fecha', 'Fecha_Cosecha') if c in df.columns),
+            None,
+        )
+        fecha_k = (
+            df[col_fecha].astype('string').str.slice(0, 10)
+            if col_fecha is not None
+            else pd.Series(pd.NA, index=df.index, dtype='string')
+        )
+
+        claves_df = pd.DataFrame({
+            '_geo': df['ID_Geografia'] if 'ID_Geografia' in df.columns else None,
+            '_var': df['ID_Variedad'] if 'ID_Variedad' in df.columns else None,
+            '_mod': df['_id_modulo_catalogo'] if '_id_modulo_catalogo' in df.columns else None,
+            '_fec': fecha_k,
+        }, index=df.index)
+
+        unicos = claves_df.drop_duplicates()
+        mapa_campana: dict[tuple, Any] = {}
+        for g, v, m, f in zip(
+            unicos['_geo'].tolist(),
+            unicos['_var'].tolist(),
+            unicos['_mod'].tolist(),
+            unicos['_fec'].tolist(),
+        ):
+            g_val = None if pd.isna(g) else g
+            v_val = None if pd.isna(v) else v
+            m_val = None if pd.isna(m) else m
+            f_val = None if pd.isna(f) else str(f)
+            mapa_campana[(g_val, v_val, m_val, f_val)] = obtener_id_campana(
+                g_val, v_val, f_val, self.engine, id_modulo_catalogo=m_val
+            )
+
+        lookup_df = pd.DataFrame(
+            [
+                {'_geo': k[0], '_var': k[1], '_mod': k[2], '_fec': k[3], '_camp_res': val}
+                for k, val in mapa_campana.items()
+            ]
+        )
+        merged = claves_df.merge(lookup_df, on=['_geo', '_var', '_mod', '_fec'], how='left')
+        camp_res = pd.Series(merged['_camp_res'].to_numpy(), index=df.index)
+        if 'ID_Campana' in df.columns:
+            df['ID_Campana'] = df['ID_Campana'].where(df['ID_Campana'].notna(), camp_res)
+        else:
+            df['ID_Campana'] = camp_res
+        return df
+
+    def _limpiar_duplicados_internos_df(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Deduplicación intra-batch vectorizada en DataFrame (equivalente a _limpiar_duplicados_internos)."""
+        if not self.columnas_clave_unica or df.empty:
+            return df
+
+        clave_cols = [c for c in self.columnas_clave_unica if c in df.columns]
+        if not clave_cols:
+            return df
+
+        tiebreaker = getattr(self, 'columna_tiebreaker_timestamp', None)
+        if tiebreaker and tiebreaker in df.columns:
+            ts_sort = pd.to_datetime(df[tiebreaker], errors='coerce')
+            if getattr(ts_sort.dt, 'tz', None) is not None:
+                ts_sort = ts_sort.dt.tz_localize(None)
+            ts_sort = ts_sort.fillna(pd.Timestamp('1900-01-01'))
+
+            if 'id_origen_rastreo' in df.columns:
+                id_sort = pd.to_numeric(df['id_origen_rastreo'], errors='coerce').fillna(-1).astype('int64')
+            else:
+                id_sort = pd.Series(-1, index=df.index, dtype='int64')
+
+            df_ordenado = df.assign(_ts_sort_p3=ts_sort, _id_sort_p3=id_sort)
+            df_ordenado = df_ordenado.sort_values(
+                by=['_ts_sort_p3', '_id_sort_p3'],
+                ascending=[False, False],
+                kind='mergesort',
+            )
+            df_limpio = df_ordenado.drop_duplicates(subset=clave_cols, keep='first')
+            df_limpio = df_limpio.drop(columns=['_ts_sort_p3', '_id_sort_p3']).reset_index(drop=True)
+
+            resueltos = len(df) - len(df_limpio)
+            if resueltos > 0:
+                self.resumen['resueltos_por_tiebreaker'] = (
+                    self.resumen.get('resueltos_por_tiebreaker', 0) + resueltos
+                )
+                _log.info(
+                    f"[{self.tabla_destino}] Dedup intra-batch vectorizado por tiebreaker "
+                    f"'{tiebreaker}': {resueltos} descartado(s), queda la medición más reciente."
+                )
+            return df_limpio
+
+        dup_mask = df.duplicated(subset=clave_cols, keep='first')
+        if dup_mask.any():
+            df_dups = df.loc[dup_mask]
+            ids_dup_set = set()
+            for row in df_dups.to_dict(orient='records'):
+                id_origen = row.get('id_origen_rastreo')
+                if id_origen is not None and not pd.isna(id_origen):
+                    id_int = int(id_origen)
+                    ids_dup_set.add(id_int)
+                    valor_resumen = " | ".join([str(row.get(c)) for c in clave_cols])
+                    self.registrar_rechazo(
+                        id_origen=id_int,
+                        columna=",".join(self.columnas_clave_unica),
+                        valor=valor_resumen,
+                        motivo=f"Registro duplicado dentro del mismo archivo para {self.tabla_destino}",
+                        tipo_regla='DUPLICADO_INTERNO',
+                        severidad='MEDIO',
+                        fila=row,
+                        es_duplicado_interno=True,
+                    )
+            if ids_dup_set and self.ids_procesados:
+                self.ids_procesados = [i for i in self.ids_procesados if i not in ids_dup_set]
+
+        return df.loc[~dup_mask].reset_index(drop=True)
+
     def _crear_y_cargar_temp(
         self,
         conexion,
@@ -606,93 +810,114 @@ class BaseFactProcessor:
     def _ejecutar_insercion_masiva_segura(
         self,
         contexto: ContextoTransaccionalETL,
-        lista_dicts: list[dict],
+        lista_dicts: list[dict] | pd.DataFrame,
         nombre_temp: str,
     ) -> None:
         """
         Deduplicacion y carga masiva en 5 pasos sin consumir RAM del servidor.
 
-        1. Deduplicación interna: limpia duplicados dentro del mismo batch.
-        2. Inferir tipos SQL escaneando el batch completo por columna.
-        3+4. Crear #Temp e insertar batch vía crear_e_insertar_temp (helper compartido).
-        5. Detectar duplicados con INNER JOIN contra la tabla destino.
-        6. Insertar solo los NO-duplicados con WHERE NOT EXISTS / MERGE tiebreaker.
+        Acepta tanto `list[dict]` (retrocompatible) como `pd.DataFrame` (fast-path
+        vectorizado que evita materializar millones de dicts en Python).
         """
-        if not lista_dicts:
-            return
+        es_df = isinstance(lista_dicts, pd.DataFrame)
+        if es_df:
+            if lista_dicts.empty:
+                return
+            _log.info(f"DEBUG: Comenzando _ejecutar_insercion_masiva_segura (DataFrame) para {len(lista_dicts)} registros...")
+            df_batch = self._inyectar_id_campana_df(lista_dicts.copy())
+            _log.info("DEBUG: Inyección ID_Campana (DF) terminada. Iniciando dedup interno vectorizado...")
+            df_limpio = self._limpiar_duplicados_internos_df(df_batch)
+            if df_limpio.empty:
+                return
+            conexion = contexto._conexion_activa()
+            todas_cols = list(df_limpio.columns)
+            cols_con_tipos: list[tuple[str, str]] = [
+                (col, self._inferir_tipo_columna_serie(df_limpio[col]))
+                for col in todas_cols
+            ]
+            total_filas = len(df_limpio)
+            lista_dicts_limpia = []
+        else:
+            if not lista_dicts:
+                return
+            _log.info(f"DEBUG: Comenzando _ejecutar_insercion_masiva_segura para {len(lista_dicts)} registros...")
 
-        _log.info(f"DEBUG: Comenzando _ejecutar_insercion_masiva_segura para {len(lista_dicts)} registros...")
+            # 0. Inyección automática de ID_Campana (Nueva Arquitectura)
+            if any('ID_Campana' not in row for row in lista_dicts):
+                from mdm.lookup import obtener_id_campana
+                _cache_campana_local: dict[tuple, Any] = {}
+                lista_original = lista_dicts
+                lista_dicts = []
 
-        # 0. Inyección automática de ID_Campana (Nueva Arquitectura)
-        if any('ID_Campana' not in row for row in lista_dicts):
-            from mdm.lookup import obtener_id_campana
-            _cache_campana_local: dict[tuple, Any] = {}
-            lista_original = lista_dicts
-            lista_dicts = []
-            
-            for row in lista_original:
-                if 'ID_Campana' not in row:
-                    id_geo  = row.get('ID_Geografia')
-                    id_var  = row.get('ID_Variedad')
-                    id_mod  = row.get('_id_modulo_catalogo')
-                    fecha   = row.get('Fecha_Evento') or row.get('Fecha') or row.get('Fecha_Cosecha')
-                    fecha_k = str(fecha)[:10] if fecha is not None else None
-                    clave   = (id_geo, id_var, id_mod, fecha_k)
-                    
-                    if clave not in _cache_campana_local:
-                        _cache_campana_local[clave] = obtener_id_campana(id_geo, id_var, fecha, self.engine, id_modulo_catalogo=id_mod)
-                    
-                    id_campana = _cache_campana_local[clave]
-                    row['ID_Campana'] = id_campana
-                
-                lista_dicts.append(row)
+                for row in lista_original:
+                    if 'ID_Campana' not in row:
+                        id_geo  = row.get('ID_Geografia')
+                        id_var  = row.get('ID_Variedad')
+                        id_mod  = row.get('_id_modulo_catalogo')
+                        fecha   = row.get('Fecha_Evento') or row.get('Fecha') or row.get('Fecha_Cosecha')
+                        fecha_k = str(fecha)[:10] if fecha is not None else None
+                        clave   = (id_geo, id_var, id_mod, fecha_k)
 
-        _log.info("DEBUG: Inyección ID_Campana terminada. Iniciando limpieza duplicados internos...")
-        # 1. Deduplicación interna en memoria (para evitar IntegrityError en el INSERT final)
-        lista_dicts_limpia = self._limpiar_duplicados_internos(lista_dicts)
-        
-        if not lista_dicts_limpia:
-             return
+                        if clave not in _cache_campana_local:
+                            _cache_campana_local[clave] = obtener_id_campana(id_geo, id_var, fecha, self.engine, id_modulo_catalogo=id_mod)
 
-        # Convertir tipos numpy a nativos de Python para evitar fallos de inferencia y de pyodbc
-        import numpy as np
-        def to_python_type(val):
-            if isinstance(val, (np.integer, np.int64, np.int32, np.int16, np.int8)):
-                return int(val)
-            if isinstance(val, (np.floating, np.float64, np.float32)):
-                return float(val)
-            if isinstance(val, np.bool_):
-                return bool(val)
-            if pd.isna(val):
-                return None
-            return val
+                        id_campana = _cache_campana_local[clave]
+                        row['ID_Campana'] = id_campana
 
-        lista_dicts_limpia = [
-            {k: to_python_type(v) for k, v in row.items()}
-            for row in lista_dicts_limpia
-        ]
+                    lista_dicts.append(row)
 
-        _log.info("DEBUG: Conversión de tipos Python terminada. Listando cols y tipos SQL...")
-        conexion = contexto._conexion_activa()
-        todas_cols = list(lista_dicts_limpia[0].keys())
+            _log.info("DEBUG: Inyección ID_Campana terminada. Iniciando limpieza duplicados internos...")
+            # 1. Deduplicación interna en memoria (para evitar IntegrityError en el INSERT final)
+            lista_dicts_limpia = self._limpiar_duplicados_internos(lista_dicts)
 
-        # 2. Inferir tipos SQL escaneando el batch completo por columna
-        # (Se calcula una única vez con la lista limpia completa para asegurar consistencia de tipos en el esquema de la temporal)
-        cols_con_tipos: list[tuple[str, str]] = [
-            (col, self._inferir_tipo_columna(lista_dicts_limpia, col))
-            for col in todas_cols
-        ]
+            if not lista_dicts_limpia:
+                return
 
-        # Obtener columnas reales de la tabla destino en base de datos para evitar error 42S22 (columna no existe en destino)
+            # Convertir tipos numpy a nativos de Python para evitar fallos de inferencia y de pyodbc
+            import numpy as np
+            def to_python_type(val):
+                if isinstance(val, (np.integer, np.int64, np.int32, np.int16, np.int8)):
+                    return int(val)
+                if isinstance(val, (np.floating, np.float64, np.float32)):
+                    return float(val)
+                if isinstance(val, np.bool_):
+                    return bool(val)
+                if pd.isna(val):
+                    return None
+                return val
+
+            lista_dicts_limpia = [
+                {k: to_python_type(v) for k, v in row.items()}
+                for row in lista_dicts_limpia
+            ]
+
+            _log.info("DEBUG: Conversión de tipos Python terminada. Listando cols y tipos SQL...")
+            conexion = contexto._conexion_activa()
+            todas_cols = list(lista_dicts_limpia[0].keys())
+
+            # 2. Inferir tipos SQL escaneando el batch completo por columna
+            cols_con_tipos = [
+                (col, self._inferir_tipo_columna(lista_dicts_limpia, col))
+                for col in todas_cols
+            ]
+            total_filas = len(lista_dicts_limpia)
+            df_limpio = None
+
+        # Obtener columnas reales y nulabilidad de la tabla destino (evita 42S22 y permite ON SARGable)
         partes_tabla = self.tabla_destino.split('.')
         esquema = partes_tabla[0] if len(partes_tabla) > 1 else 'dbo'
         tabla = partes_tabla[-1]
         sql_cols = text("""
-            SELECT COLUMN_NAME 
-            FROM INFORMATION_SCHEMA.COLUMNS 
+            SELECT COLUMN_NAME, IS_NULLABLE
+            FROM INFORMATION_SCHEMA.COLUMNS
             WHERE TABLE_SCHEMA = :esquema AND TABLE_NAME = :tabla
         """)
-        columnas_reales = {row[0] for row in conexion.execute(sql_cols, {"esquema": esquema, "tabla": tabla}).fetchall()}
+        rows_cols = conexion.execute(sql_cols, {"esquema": esquema, "tabla": tabla}).fetchall()
+        columnas_reales = {row[0] for row in rows_cols}
+        columnas_nullables = {
+            row[0] for row in rows_cols
+            if len(row) > 1 and str(row[1]).upper() == 'YES'
+        }
 
         # 5. Detectar duplicados (Filtrando columnas que existen en el destino para evitar error 42S22)
         columnas_fisicas_key = [c for c in self.columnas_clave_unica if c in todas_cols and c != 'id_origen_rastreo' and c in columnas_reales]
@@ -701,98 +926,150 @@ class BaseFactProcessor:
                 f"[{self.tabla_destino}] columnas_clave_unica no tiene interseccion con las columnas de la tabla real. "
                 f"Clave definida: {self.columnas_clave_unica} | Columnas reales: {columnas_reales}"
             )
-        clausula_on_tmp = " AND ".join([f"(tmp.[{c}] = dest.[{c}] OR (tmp.[{c}] IS NULL AND dest.[{c}] IS NULL))" for c in columnas_fisicas_key])
-        clausula_on_src = " AND ".join([f"(src.[{c}] = dest.[{c}] OR (src.[{c}] IS NULL AND dest.[{c}] IS NULL))" for c in columnas_fisicas_key])
+
+        # Predicado ON 100% SARGable: '=' en columnas NOT NULL e 'IS NOT DISTINCT FROM' en nullables
+        # (permite Index Seek sobre UX_* en SQL Server 2022/2025 en vez de Table Scan O(N^2)).
+        def _construir_on_sargable(alias_izq: str) -> str:
+            partes = []
+            for c in columnas_fisicas_key:
+                if c in columnas_nullables:
+                    partes.append(f"{alias_izq}.[{c}] IS NOT DISTINCT FROM dest.[{c}]")
+                else:
+                    partes.append(f"{alias_izq}.[{c}] = dest.[{c}]")
+            return " AND ".join(partes)
+
+        clausula_on_tmp = _construir_on_sargable("tmp")
+        clausula_on_src = _construir_on_sargable("src")
 
         # Columnas físicas para INSERT/UPDATE (excluir auxiliares internas, de rastreo y las que no existen en la base de datos real)
         columnas_dest = [c for c in todas_cols if c != 'id_origen_rastreo' and not c.endswith('_Virtual') and not c.startswith('_') and c in columnas_reales]
 
         tiebreaker = getattr(self, 'columna_tiebreaker_timestamp', None)
 
-        _log.info(f"DEBUG: Preparando inserción en chunks de 50000 para tabla real. Cols destino: {len(columnas_dest)}")
-        # Hacemos chunking físico (lotes de 50,000 registros) para evitar bloqueos y consumo excesivo en tempdb/SQL Server
-        chunk_size = 50000
-        for chunk_idx in range(0, len(lista_dicts_limpia), chunk_size):
-            chunk_batch = lista_dicts_limpia[chunk_idx:chunk_idx+chunk_size]
-            if not chunk_batch:
-                continue
+        # Fast-path: si la tabla destino está vacía (reproceso atómico o primera carga) y
+        # ya deduplicamos intra-batch, insertar directo con TABLOCK sin MERGE ni NOT EXISTS.
+        try:
+            destino_vacio = (
+                conexion.execute(text(f"SELECT TOP (1) 1 FROM {self.tabla_destino}")).fetchone()
+                is None
+            )
+        except Exception:
+            destino_vacio = False
 
-            _log.info(f"DEBUG: Ejecutando chunk {chunk_idx // chunk_size + 1}...")
-            # Asegurar de eliminar la tabla temporal por si quedó colgada de alguna iteración previa
-            conexion.execute(text(f"IF OBJECT_ID('tempdb..{nombre_temp}') IS NOT NULL DROP TABLE {nombre_temp}"))
+        chunk_size = int(getattr(self, 'chunk_size_insercion', 100000))
+        modo_txt = "INSERT directo (TABLOCK, destino vacío)" if destino_vacio else (
+            "MERGE SARGable" if (tiebreaker and tiebreaker in todas_cols) else "INSERT NOT EXISTS SARGable"
+        )
+        _log.info(
+            f"DEBUG: Preparando inserción en chunks de {chunk_size} ({modo_txt}). Cols destino: {len(columnas_dest)}"
+        )
 
-            # 3+4. Crear #Temp e insertar batch en un solo paso (helper compartido)
-            self._crear_y_cargar_temp(conexion, nombre_temp, cols_con_tipos, chunk_batch, todas_cols)
+        # Crear #Temp UNA sola vez fuera del loop y reutilizar con TRUNCATE TABLE por chunk
+        from utils.sql_lotes import insertar_en_temp_existente
+        cols_ddl = ', '.join(f'[{col}] {tipo}' for col, tipo in cols_con_tipos)
+        conexion.execute(text(f"IF OBJECT_ID('tempdb..{nombre_temp}') IS NOT NULL DROP TABLE {nombre_temp}"))
+        conexion.execute(text(f"CREATE TABLE {nombre_temp} ({cols_ddl})"))
 
-            if tiebreaker and tiebreaker in todas_cols:
-                # 6-TB. MERGE "último timestamp gana"
-                col_update = ", ".join(
-                    [f"dest.[{c}] = src.[{c}]" for c in columnas_dest if c not in columnas_fisicas_key]
-                )
-                col_insert_list = ", ".join([f"[{c}]" for c in columnas_dest])
-                col_values_list = ", ".join([f"src.[{c}]" for c in columnas_dest])
+        col_insert_list = ", ".join([f"[{c}]" for c in columnas_dest])
+        col_select_src = ", ".join([f"src.[{c}]" for c in columnas_dest])
+        col_select_tmp = ", ".join([f"tmp.[{c}]" for c in columnas_dest])
 
-                sql_merge = text(f"""
-                    MERGE {self.tabla_destino} AS dest
-                    USING {nombre_temp} AS src
-                    ON ({clausula_on_src})
-                    WHEN MATCHED AND ISNULL(src.[{tiebreaker}], '19000101') > ISNULL(dest.[Fecha_Sistema], '19000101')
-                        THEN UPDATE SET {col_update}
-                    WHEN NOT MATCHED BY TARGET
-                        THEN INSERT ({col_insert_list}) VALUES ({col_values_list})
-                    OUTPUT $action
-                    OPTION (RECOMPILE);
-                """)
-                filas_accion = conexion.execute(sql_merge).fetchall()
-                n_insert = sum(1 for r in filas_accion if r[0] == 'INSERT')
-                n_update = sum(1 for r in filas_accion if r[0] == 'UPDATE')
-                self.resumen['insertados'] += n_insert
-                self.resumen.setdefault('actualizados_por_tiebreaker', 0)
-                self.resumen['actualizados_por_tiebreaker'] += n_update
-                if n_update > 0:
-                    _log.info(
-                        f"[{self.tabla_destino}] MERGE tiebreaker chunk {chunk_idx // chunk_size + 1}: "
-                        f"{n_insert} INSERT, {n_update} UPDATE."
+        try:
+            for chunk_idx in range(0, total_filas, chunk_size):
+                if es_df:
+                    df_chunk = df_limpio.iloc[chunk_idx:chunk_idx + chunk_size]
+                    n_chunk = len(df_chunk)
+                    if n_chunk == 0:
+                        continue
+                    datos_chunk = list(zip(*(self._serie_a_lista_python(df_chunk[c]) for c in todas_cols)))
+                else:
+                    chunk_batch = lista_dicts_limpia[chunk_idx:chunk_idx + chunk_size]
+                    n_chunk = len(chunk_batch)
+                    if n_chunk == 0:
+                        continue
+                    datos_chunk = [tuple(row.get(c) for c in todas_cols) for row in chunk_batch]
+
+                num_chunk = chunk_idx // chunk_size + 1
+                _log.info(f"DEBUG: Ejecutando chunk {num_chunk}...")
+                if chunk_idx > 0:
+                    conexion.execute(text(f"TRUNCATE TABLE {nombre_temp}"))
+
+                insertar_en_temp_existente(conexion, nombre_temp, cols_con_tipos, datos_chunk)
+
+                if destino_vacio:
+                    sql_bulk = text(f"""
+                        INSERT INTO {self.tabla_destino} WITH (TABLOCK) ({col_insert_list})
+                        SELECT {col_select_tmp}
+                        FROM {nombre_temp} tmp
+                    """)
+                    res_bulk = conexion.execute(sql_bulk)
+                    self.resumen['insertados'] += max(0, res_bulk.rowcount if res_bulk.rowcount and res_bulk.rowcount > 0 else n_chunk)
+                elif tiebreaker and tiebreaker in todas_cols:
+                    # 6-TB. MERGE SARGable "último timestamp gana" con conteo agregado en SQL (máx 2 filas por red)
+                    col_update = ", ".join(
+                        [f"dest.[{c}] = src.[{c}]" for c in columnas_dest if c not in columnas_fisicas_key]
                     )
-            else:
-                # 5-orig. Detectar duplicados externos y marcarlos
-                sql_duplicados = text(f"""
-                    SELECT tmp.[id_origen_rastreo]
-                    FROM {nombre_temp} tmp
-                    INNER JOIN {self.tabla_destino} dest ON {clausula_on_tmp}
-                """)
-                duplicados = conexion.execute(sql_duplicados).fetchall()
-                ids_duplicados = {int(d[0]) for d in duplicados if d[0] is not None}
+                    sql_merge = text(f"""
+                        DECLARE @acciones TABLE (accion NVARCHAR(10));
+                        MERGE {self.tabla_destino} AS dest
+                        USING {nombre_temp} AS src
+                        ON ({clausula_on_src})
+                        WHEN MATCHED AND ISNULL(src.[{tiebreaker}], '19000101') > ISNULL(dest.[Fecha_Sistema], '19000101')
+                            THEN UPDATE SET {col_update}
+                        WHEN NOT MATCHED BY TARGET
+                            THEN INSERT ({col_insert_list}) VALUES ({col_select_src})
+                        OUTPUT $action INTO @acciones (accion)
+                        OPTION (RECOMPILE);
+                        SELECT accion, COUNT(*) AS total FROM @acciones GROUP BY accion;
+                    """)
+                    filas_accion = conexion.execute(sql_merge).fetchall()
+                    conteo = {str(r[0]): int(r[1]) for r in filas_accion}
+                    n_insert = conteo.get('INSERT', 0)
+                    n_update = conteo.get('UPDATE', 0)
+                    self.resumen['insertados'] += n_insert
+                    self.resumen.setdefault('actualizados_por_tiebreaker', 0)
+                    self.resumen['actualizados_por_tiebreaker'] += n_update
+                    if n_update > 0:
+                        _log.info(
+                            f"[{self.tabla_destino}] MERGE tiebreaker chunk {num_chunk}: "
+                            f"{n_insert} INSERT, {n_update} UPDATE."
+                        )
+                else:
+                    # 5-orig. Detectar duplicados externos y marcarlos
+                    sql_duplicados = text(f"""
+                        SELECT tmp.[id_origen_rastreo]
+                        FROM {nombre_temp} tmp
+                        INNER JOIN {self.tabla_destino} dest ON {clausula_on_tmp}
+                    """)
+                    duplicados = conexion.execute(sql_duplicados).fetchall()
+                    ids_duplicados = {int(d[0]) for d in duplicados if d[0] is not None}
 
-                for id_dup in ids_duplicados:
-                    if 'rechazados_ids' not in self.resumen:
-                        self.resumen['rechazados_ids'] = []
-                    self.resumen['rechazados_ids'].append({
-                        'id': id_dup,
-                        'es_duplicado_externo': True
-                    })
-                    if id_dup in self.ids_procesados:
-                        self.ids_procesados.remove(id_dup)
-                    self.ids_rechazados.append(id_dup)
+                    for id_dup in ids_duplicados:
+                        if 'rechazados_ids' not in self.resumen:
+                            self.resumen['rechazados_ids'] = []
+                        self.resumen['rechazados_ids'].append({
+                            'id': id_dup,
+                            'es_duplicado_externo': True
+                        })
+                        if id_dup in self.ids_procesados:
+                            self.ids_procesados.remove(id_dup)
+                        self.ids_rechazados.append(id_dup)
 
-                # 6-orig. INSERT solo los nuevos via WHERE NOT EXISTS
-                col_select = ", ".join([f"tmp.[{c}]" for c in columnas_dest])
-                col_insert = ", ".join([f"[{c}]" for c in columnas_dest])
-
-                sql_insert = text(f"""
-                    INSERT INTO {self.tabla_destino} ({col_insert})
-                    SELECT {col_select}
-                    FROM {nombre_temp} tmp
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM {self.tabla_destino} dest
-                        WHERE {clausula_on_tmp}
-                    )
-                    OPTION (RECOMPILE)
-                """)
-                resultado = conexion.execute(sql_insert)
-                self.resumen['insertados'] += resultado.rowcount
-
-            # 7. Limpieza
+                    # 6-orig. INSERT solo los nuevos via WHERE NOT EXISTS SARGable
+                    sql_insert = text(f"""
+                        INSERT INTO {self.tabla_destino} ({col_insert_list})
+                        SELECT {col_select_tmp}
+                        FROM {nombre_temp} tmp
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM {self.tabla_destino} dest
+                            WHERE {clausula_on_tmp}
+                        )
+                        OPTION (RECOMPILE)
+                    """)
+                    resultado = conexion.execute(sql_insert)
+                    self.resumen['insertados'] += resultado.rowcount
+        finally:
+            # 7. Limpieza única al terminar todos los chunks
             conexion.execute(text(f"IF OBJECT_ID('tempdb..{nombre_temp}') IS NOT NULL DROP TABLE {nombre_temp}"))
 
     def _vectorized_get_raw_val(self, df: pd.DataFrame, v_raw_df: pd.DataFrame, col: str) -> pd.Series:

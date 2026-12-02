@@ -92,6 +92,35 @@ class PrettyConsoleFormatter(logging.Formatter):
 
         return f"{color}[{ts}] [{record.levelname}] {msg}{reset}"
 
+_STDOUT_LOCK = threading.Lock()
+_PREFIJO_EVENTO_ACP = "@@ACP_EVENT@@"
+_ULTIMO_PASO_SECUENCIAL: str | None = None
+
+
+class _LockedStreamHandler(logging.StreamHandler):
+    """StreamHandler sincronizado con _STDOUT_LOCK para no entrelazar con @@ACP_EVENT@@."""
+
+    def emit(self, record):
+        with _STDOUT_LOCK:
+            super().emit(record)
+
+
+def _emitir_evento(ev: str, clave: str, **campos) -> None:
+    """
+    Emite un evento estructurado JSON en una sola línea ASCII directo a sys.stdout
+    (sin pasar por etl_logger para no inyectar ANSI ni corromper el JSON de auditoría).
+    """
+    import json as _json
+
+    payload = {"v": 1, "ev": ev, "clave": clave, **campos}
+    linea = _PREFIJO_EVENTO_ACP + _json.dumps(
+        payload, ensure_ascii=True, separators=(",", ":")
+    )
+    with _STDOUT_LOCK:
+        sys.stdout.write(linea + "\n")
+        sys.stdout.flush()
+
+
 def setup_etl_logger():
     logger = logging.getLogger("ETL_Pipeline")
     logger.setLevel(logging.INFO)
@@ -101,7 +130,7 @@ def setup_etl_logger():
         return logger
 
     # 1. Consola Bonita
-    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler = _LockedStreamHandler(sys.stdout)
     stream_handler.setFormatter(PrettyConsoleFormatter())
     logger.addHandler(stream_handler)
 
@@ -284,8 +313,18 @@ def _encabezado() -> datetime:
     return inicio
 
 
-def _paso(numero: int, total: int, descripcion: str) -> None:
+def _paso(numero: int, total: int, descripcion: str, *, emitir_evento: bool = True) -> None:
     """Imprime el encabezado de un paso del pipeline: '[01/23] Descripción'."""
+    global _ULTIMO_PASO_SECUENCIAL
+    # Emitir @@ACP_EVENT@@ ANTES de _imprimir para que ejecutor.py active modo_estructurado
+    # desde el paso 1 y no duplique el primer paso por el fallback regex.
+    if _ULTIMO_PASO_SECUENCIAL is not None:
+        _emitir_evento("paso_fin", _ULTIMO_PASO_SECUENCIAL, estado="OK")
+        _ULTIMO_PASO_SECUENCIAL = None
+    if emitir_evento:
+        clave = f"paso:{numero}:{descripcion[:32]}"
+        _emitir_evento("paso_inicio", clave, nombre=descripcion.strip().rstrip("."), orden=int(numero))
+        _ULTIMO_PASO_SECUENCIAL = clave
     _imprimir(f'[{numero:02d}/{total}] {descripcion}')
 
 
@@ -447,8 +486,14 @@ def _contar_filas_tabla(engine, tabla: str) -> int:
 def _limpiar_fact_destino(engine, tabla_destino: str) -> int:
     _validar_tabla(tabla_destino)
     filas_antes = _contar_filas_tabla(engine, tabla_destino)
-    with engine.begin() as conexion:
-        conexion.execute(text(f'DELETE FROM {tabla_destino}'))
+    if filas_antes == 0:
+        return 0
+    try:
+        with engine.begin() as conexion:
+            conexion.execute(text(f'TRUNCATE TABLE {tabla_destino}'))
+    except Exception:
+        with engine.begin() as conexion:
+            conexion.execute(text(f'DELETE FROM {tabla_destino}'))
     return filas_antes
 
 
@@ -546,9 +591,35 @@ def _registrar_errores_resumen(resumen: dict, errores: list[str]) -> None:
         resumen[f'Pipeline error {indice}'] = error
 
 
-def _ejecutar_fact(nombre: str, tabla_destino: str, funcion, engine, resumen: dict) -> str | None:
+def _ejecutar_fact(
+    nombre: str,
+    tabla_destino: str,
+    funcion,
+    engine,
+    resumen: dict,
+    *,
+    orden: int | None = None,
+) -> str | None:
     id_log = registrar_inicio(tabla_destino, f'PIPELINE_FACT:{nombre}')
     r = {'insertados': 0, 'rechazados': 0, 'cuarentena': []}
+    clave_evento = f"fact:{nombre}"
+    orden_evento = int(orden if orden is not None else CATALOGO_FACTS.get(nombre, {}).get('orden', 15))
+    _emitir_evento("paso_inicio", clave_evento, nombre=f"Cargando {nombre}", orden=orden_evento)
+    evento_fin_emitido = False
+
+    def _emitir_fin_una_vez(estado: str, filas_proc: int, filas_rec: int, error: str | None = None) -> None:
+        nonlocal evento_fin_emitido
+        if evento_fin_emitido:
+            return
+        evento_fin_emitido = True
+        _emitir_evento(
+            "paso_fin",
+            clave_evento,
+            estado=estado,
+            filas_procesadas=max(0, int(filas_proc or 0)),
+            filas_rechazadas=max(0, int(filas_rec or 0)),
+            error=(error[:500] if error else None),
+        )
 
     try:
         r = funcion(engine)
@@ -582,6 +653,7 @@ def _ejecutar_fact(nombre: str, tabla_destino: str, funcion, engine, resumen: di
                 'rechazadas': r.get('rechazados', 0),
                 'mensaje': mensaje_breaker,
             })
+            _emitir_fin_una_vez('ERROR', r.get('insertados', 0), r.get('rechazados', 0), mensaje_breaker)
             if nivel_breaker == 'CRITICO':
                 raise ErrorCircuitBreakerCritico(mensaje_breaker)
             raise ErrorCircuitBreakerError(mensaje_breaker)
@@ -593,6 +665,7 @@ def _ejecutar_fact(nombre: str, tabla_destino: str, funcion, engine, resumen: di
             'rechazadas': r.get('rechazados', 0),
             'mensaje': '',
         })
+        _emitir_fin_una_vez('OK', r.get('insertados', 0), r.get('rechazados', 0))
         return None
     except ErrorCircuitBreakerCritico as error:
         # Rechazo >= LIMITE_CRITICO: abortar el pipeline completo, no continuar
@@ -604,6 +677,7 @@ def _ejecutar_fact(nombre: str, tabla_destino: str, funcion, engine, resumen: di
             'rechazadas': r.get('rechazados', 0),
             'mensaje': str(error),
         })
+        _emitir_fin_una_vez('ERROR', r.get('insertados', 0), r.get('rechazados', 0), str(error))
         raise
     except Exception as error:
         # Algunas excepciones (pyodbc, SQLAlchemy) tienen str(error) vacio.
@@ -620,6 +694,7 @@ def _ejecutar_fact(nombre: str, tabla_destino: str, funcion, engine, resumen: di
             'rechazadas': r.get('rechazados', 0),
             'mensaje': descripcion,
         })
+        _emitir_fin_una_vez('ERROR', r.get('insertados', 0), r.get('rechazados', 0), descripcion)
         return mensaje_error
 
 
@@ -681,7 +756,7 @@ def ejecutar_reproceso_facts(
     for nombre_fact in plan['facts']:
         paso_actual += 1
         meta_fact = CATALOGO_FACTS[nombre_fact]
-        _paso(paso_actual, total, f'Reprocesando {nombre_fact} (Atomico)...')
+        _paso(paso_actual, total, f'Reprocesando {nombre_fact} (Atomico)...', emitir_evento=False)
 
         def cargar_atomico(_engine, nombre=nombre_fact, meta=meta_fact):
             try:
@@ -699,7 +774,13 @@ def ejecutar_reproceso_facts(
                 limpiar_lookup()
 
         error_fact = _ejecutar_fact(
-            nombre_fact, meta_fact['tabla_destino'], cargar_atomico, engine, resumen)
+            nombre_fact,
+            meta_fact['tabla_destino'],
+            cargar_atomico,
+            engine,
+            resumen,
+            orden=paso_actual,
+        )
         if error_fact:
             errores_pipeline.append(error_fact)
             facts_con_error.append(nombre_fact)
@@ -862,8 +943,8 @@ def ejecutar() -> None:
         numero = int(poda_meta['orden'])
         tabla_destino = poda_meta['tabla_destino']
         funcion = poda_meta['funcion']
-        _paso(numero, total, f'Cargando {nombre} (Secuencial)...')
-        error_fact = _ejecutar_fact(nombre, tabla_destino, funcion, engine, resumen)
+        _paso(numero, total, f'Cargando {nombre} (Secuencial)...', emitir_evento=False)
+        error_fact = _ejecutar_fact(nombre, tabla_destino, funcion, engine, resumen, orden=numero)
         if error_fact:
             errores_pipeline.append(error_fact)
             facts_con_error.append(nombre)
@@ -888,7 +969,14 @@ def ejecutar() -> None:
 
         def _ejecutar_fact_paralelo(nombre_f, meta_f):
             thread_res = {}
-            err = _ejecutar_fact(nombre_f, meta_f['tabla_destino'], meta_f['funcion'], engine, thread_res)
+            err = _ejecutar_fact(
+                nombre_f,
+                meta_f['tabla_destino'],
+                meta_f['funcion'],
+                engine,
+                thread_res,
+                orden=int(meta_f.get('orden', 15)),
+            )
             return nombre_f, err, thread_res
 
         with ThreadPoolExecutor(max_workers=4) as executor:
