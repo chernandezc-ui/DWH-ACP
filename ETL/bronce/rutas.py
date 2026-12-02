@@ -3,16 +3,54 @@ rutas.py
 ========
 Mapeo carpeta de entrada → tabla Bronce destino.
 El ETL usa este diccionario para saber a qué tabla va cada archivo.
+Soporta subcarpetas clásicas Y una carpeta única de entrada (configurable vía
+ACP_CARPETA_ENTRADA) con auto-detección por nombre de archivo y por encabezados Excel.
 """
 
 from pathlib import Path
 import json
+import os
 import re
 import unicodedata
 
 
-# Carpeta raíz donde el usuario deposita los Excel de campo
-CARPETA_ENTRADA = Path(__file__).parent.parent / 'data' / 'entrada'
+_CARPETA_ENTRADA_DEFAULT = Path(__file__).parent.parent / 'data' / 'entrada'
+
+
+def _leer_env_carpeta_entrada() -> str | None:
+    val = os.environ.get('ACP_CARPETA_ENTRADA', '').strip()
+    if val:
+        return val
+    env_global = Path(__file__).resolve().parents[2] / '.env'
+    if env_global.exists():
+        try:
+            for linea in env_global.read_text(encoding='utf-8').splitlines():
+                linea = linea.strip()
+                if not linea or linea.startswith('#') or '=' not in linea:
+                    continue
+                k, v = linea.split('=', 1)
+                if k.strip() == 'ACP_CARPETA_ENTRADA':
+                    limpio = v.strip().strip('"').strip("'")
+                    if limpio:
+                        return limpio
+        except Exception:
+            pass
+    return None
+
+
+def obtener_carpeta_entrada() -> Path:
+    """
+    Retorna la carpeta raíz de entrada configurada vía ACP_CARPETA_ENTRADA
+    (entorno o .env global), o ETL/data/entrada por defecto.
+    """
+    custom = _leer_env_carpeta_entrada()
+    if custom:
+        return Path(custom).expanduser()
+    return _CARPETA_ENTRADA_DEFAULT
+
+
+# Carpeta raíz donde el usuario deposita los Excel de campo (subcarpetas o bandeja única)
+CARPETA_ENTRADA = obtener_carpeta_entrada()
 
 # Carpeta donde se archivan los Excel ya procesados
 CARPETA_PROCESADOS = Path(__file__).parent.parent / 'data' / 'procesados'
@@ -120,16 +158,172 @@ def _inferir_carpeta_por_archivo(nombre_archivo: str) -> str | None:
     return None
 
 
+# Firmas de encabezados distintivos (normalizados) para auto-detectar la tabla
+# destino cuando un Excel se suelta en la carpeta raíz con un nombre genérico.
+# Formato: carpeta_canonica -> (min_coincidencias, conjunto_de_tokens_distintivos)
+FIRMAS_ENCABEZADOS: dict[str, tuple[int, frozenset[str]]] = {
+    'data_sap': (2, frozenset({
+        'kg_neto_mp', 'peso_neto', 'material', 'centro', 'lote',
+        'fecha_contabilizacion', 'clase_movimiento', 'codigo_sap', 'doc_material',
+    })),
+    'tareos': (2, frozenset({
+        'horas_normales', 'horas_extras', 'labor', 'actividad',
+        'trabajador', 'planilla', 'jornal', 'horas_hombre', 'rendimiento',
+    })),
+    'telemetria_clima': (2, frozenset({
+        'temperatura', 'humedad_relativa', 'radiacion_solar', 'precipitacion',
+        'velocidad_viento', 'evapotranspiracion', 'et0', 'estacion', 'punto_rocio',
+    })),
+    'reporte_clima': (2, frozenset({
+        'temp_max', 'temp_min', 'hr_max', 'hr_min', 'lluvia', 'horas_frio',
+    })),
+    'evaluacion_pesos': (2, frozenset({
+        'peso_bayas_pequenas', 'peso_cosechables', 'bayas_pequenas',
+        'cosechables', 'peso_promedio_baya', 'peso_baya', 'peso_promedio',
+    })),
+    'evaluacion_calidad_poda': (2, frozenset({
+        'tallos_planta', 'longitud_tallo', 'diametro_tallo', 'ramilla_planta',
+        'tocones_planta', 'cortes_defectuosos', 'altura_poda',
+    })),
+    'induccion_floral': (2, frozenset({
+        'plantas_por_cama', 'plantas_con_induccion', 'brotes_con_induccion',
+        'brotes_totales', 'brotes_con_flor',
+    })),
+    'tasa_crecimiento_brotes': (2, frozenset({
+        'estado_vegetativo', 'tipo_tallo', 'ensayo', 'medida',
+        'fecha_poda_aux', 'tasa_crecimiento',
+    })),
+    'fisiologia': (2, frozenset({
+        'tercio', 'hinchadas', 'productivas', 'total_org',
+        'brotes_prod', 'yemas_hinchadas',
+    })),
+    'floracion': (2, frozenset({
+        'n_plantas_evaluadas', 'n_plantas_en_floracion',
+        'plantas_evaluadas', 'plantas_en_floracion',
+    })),
+    'evaluacion_vegetativa': (2, frozenset({
+        'altura', 'tallos_basales', 'tallos_basales_nuevos',
+        'brotes_generales_1', 'brotes_productivos_totales', 'diametro_brote1',
+    })),
+    'conteo_fruta': (3, frozenset({
+        'botones_florales', 'flores', 'bayas_grandes', 'bayas_cremas',
+        'bayas_maduras', 'bayas_cosechables', 'plantas_productivas', 'muestras',
+    })),
+    'peladas': (1, frozenset({
+        'peladas', 'fruto_pelado', 'porcentaje_peladas', 'bayas_peladas',
+    })),
+    'ciclos_fenologicos': (2, frozenset({
+        'color_cinta', 'cinta', 'organo', 'estado_fenologico',
+        'dias_ciclo', 'fecha_cinta',
+    })),
+    'censo_plantas': (2, frozenset({
+        'plantas_vivas', 'plantas_muertas', 'plantas_faltantes',
+        'censo', 'total_plantas',
+    })),
+    'base_plantas_area': (2, frozenset({
+        'area_ha', 'hectareas', 'plantas_instaladas',
+        'densidad_plantas', 'marco_plantacion',
+    })),
+    'calibres': (2, frozenset({
+        'calibre', 'jumbo', 'extra_large', 'large', 'medium', 'small',
+    })),
+}
+
+
+def _leer_encabezados_excel(ruta_archivo: Path, max_filas: int = 10) -> set[str]:
+    """
+    Lee únicamente las primeras filas de la primera hoja de un .xlsx para extraer
+    los tokens normalizados de sus encabezados (rápido, sin cargar el archivo completo).
+    """
+    tokens: set[str] = set()
+    try:
+        from python_calamine import CalamineWorkbook
+
+        wb = CalamineWorkbook.from_path(str(ruta_archivo))
+        if not wb.sheet_names:
+            return tokens
+        filas = wb.get_sheet_by_name(wb.sheet_names[0]).to_python()
+        for fila in filas[:max_filas]:
+            for celda in fila:
+                if isinstance(celda, str):
+                    norm = _normalizar_nombre(celda)
+                    if norm and len(norm) >= 2:
+                        tokens.add(norm)
+        return tokens
+    except Exception:
+        pass
+
+    try:
+        import openpyxl
+
+        wb = openpyxl.load_workbook(ruta_archivo, read_only=True, data_only=True)
+        try:
+            ws = wb.active
+            if ws is None:
+                return tokens
+            for i, fila in enumerate(ws.iter_rows(values_only=True)):
+                if i >= max_filas:
+                    break
+                for celda in fila:
+                    if isinstance(celda, str):
+                        norm = _normalizar_nombre(celda)
+                        if norm and len(norm) >= 2:
+                            tokens.add(norm)
+        finally:
+            wb.close()
+    except Exception:
+        return tokens
+    return tokens
+
+
+def clasificar_encabezados(encabezados_normalizados: set[str]) -> str | None:
+    """Función pura: elige la carpeta Bronce con mayor coincidencia de encabezados."""
+    mejor_carpeta: str | None = None
+    mejor_score = 0
+    segundo_score = 0
+
+    for carpeta, (min_hits, firma) in FIRMAS_ENCABEZADOS.items():
+        hits = sum(
+            1 for clave in firma
+            if clave in encabezados_normalizados
+            or any(clave in enc for enc in encabezados_normalizados)
+        )
+        if hits < min_hits:
+            continue
+        if hits > mejor_score:
+            segundo_score = mejor_score
+            mejor_score = hits
+            mejor_carpeta = carpeta
+        elif hits > segundo_score:
+            segundo_score = hits
+
+    # Si hay empate exacto entre dos tablas distintas, no adivinar a ciegas
+    if mejor_carpeta is not None and mejor_score == segundo_score:
+        return None
+    return mejor_carpeta
+
+
+def _inferir_carpeta_por_encabezados(ruta_archivo: Path) -> str | None:
+    """
+    Clasifica automáticamente un Excel suelto analizando sus encabezados cuando
+    el nombre del archivo no coincide con ningún alias conocido.
+    """
+    encabezados = _leer_encabezados_excel(ruta_archivo)
+    if not encabezados:
+        return None
+    return clasificar_encabezados(encabezados)
+
+
 def obtener_archivo_mas_reciente(carpeta: Path) -> Path | None:
     """
-    Retorna el archivo .xlsx más reciente de una carpeta.
+    Retorna el archivo .xlsx más reciente de una carpeta (ignora temporales ~$).
     Si no hay archivos, retorna None.
     """
     archivos = sorted(
         (
             archivo
             for archivo in carpeta.glob('*.xlsx')
-            if not _archivo_tiene_marca_vigente(archivo)
+            if not archivo.name.startswith('~$') and not _archivo_tiene_marca_vigente(archivo)
         ),
         key=lambda archivo: archivo.stat().st_mtime,
         reverse=True
@@ -159,18 +353,21 @@ def _archivo_tiene_marca_vigente(ruta_archivo: Path) -> bool:
     )
 
 
-def listar_carpetas_con_archivos() -> list[tuple[str, Path, str]]:
+def listar_carpetas_con_archivos(carpeta_entrada: Path | None = None) -> list[tuple[str, Path, str]]:
     """
-    Recorre CARPETA_ENTRADA y retorna solo las carpetas
+    Recorre CARPETA_ENTRADA (o ACP_CARPETA_ENTRADA) y retorna solo las carpetas
     que tienen al menos un archivo .xlsx pendiente.
+    Soporta subcarpetas clásicas Y archivos sueltos en la carpeta raíz
+    (auto-detectados por nombre o por sus encabezados de columna).
 
     Retorna lista de tuplas: (nombre_carpeta, ruta_archivo, tabla_destino)
     """
+    raiz = carpeta_entrada if carpeta_entrada is not None else obtener_carpeta_entrada()
     pendientes_por_carpeta: dict[str, Path] = {}
 
-    if CARPETA_ENTRADA.exists():
+    if raiz.exists():
         # 1) Subcarpetas (acepta tildes, mayusculas y separadores distintos).
-        for ruta in CARPETA_ENTRADA.iterdir():
+        for ruta in raiz.iterdir():
             if not ruta.is_dir():
                 continue
 
@@ -186,12 +383,15 @@ def listar_carpetas_con_archivos() -> list[tuple[str, Path, str]]:
             if actual is None or archivo.stat().st_mtime > actual.stat().st_mtime:
                 pendientes_por_carpeta[carpeta_canonica] = archivo
 
-        # 2) Archivos sueltos en data/entrada.
-        for archivo in CARPETA_ENTRADA.glob('*.xlsx'):
-            if _archivo_tiene_marca_vigente(archivo):
+        # 2) Archivos sueltos en la carpeta única de entrada (nombre → encabezados).
+        for archivo in raiz.glob('*.xlsx'):
+            if archivo.name.startswith('~$') or _archivo_tiene_marca_vigente(archivo):
                 continue
 
-            carpeta_canonica = _inferir_carpeta_por_archivo(archivo.name)
+            carpeta_canonica = (
+                _inferir_carpeta_por_archivo(archivo.name)
+                or _inferir_carpeta_por_encabezados(archivo)
+            )
             if not carpeta_canonica:
                 continue
 
@@ -213,9 +413,10 @@ def crear_estructura_carpetas() -> None:
     Crea las carpetas de entrada y procesados si no existen.
     Se llama una sola vez al inicializar el proyecto.
     """
+    raiz = obtener_carpeta_entrada()
     for nombre_carpeta in RUTAS:
-        (CARPETA_ENTRADA / nombre_carpeta).mkdir(parents=True, exist_ok=True)
+        (raiz / nombre_carpeta).mkdir(parents=True, exist_ok=True)
         (CARPETA_PROCESADOS / nombre_carpeta).mkdir(parents=True, exist_ok=True)
         (CARPETA_RECHAZADOS / nombre_carpeta).mkdir(parents=True, exist_ok=True)
 
-    print(f'Estructura de carpetas creada en: {CARPETA_ENTRADA}')
+    print(f'Estructura de carpetas creada en: {raiz}')

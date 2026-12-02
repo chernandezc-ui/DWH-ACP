@@ -4,7 +4,29 @@ schemas/cuarentena/respuesta.py
 Schemas de SALIDA para el módulo Cuarentena.
 """
 from datetime import datetime
+from typing import Any
 from pydantic import BaseModel, Field
+
+
+class ParClaveValorCuarentena(BaseModel):
+    campo: str
+    valor: str
+    valor_legible: str | None = Field(default=None)
+
+
+class ContextoCuarentena(BaseModel):
+    """Contexto enriquecido de una incidencia de cuarentena para inspección visual."""
+    tipo_error: str = Field(
+        description="Clasificación automática: DUPLICADO | HOMOLOGACION | GEOGRAFIA_MAESTRO | REGLA_DQ."
+    )
+    columnas_afectadas: list[str] = Field(default_factory=list)
+    pares_clave_valor: list[ParClaveValorCuarentena] = Field(default_factory=list)
+    tabla_bronce_resuelta: str | None = Field(default=None)
+    columna_pk_bronce: str | None = Field(default=None)
+    columnas_resaltadas_bronce: list[str] = Field(default_factory=list)
+    fila_bronce: dict[str, Any] | None = Field(default=None)
+    fila_original: dict[str, Any] | None = Field(default=None)
+
 
 class RespuestaCuarentena(BaseModel):
     """
@@ -20,6 +42,7 @@ class RespuestaCuarentena(BaseModel):
     motivo:         str | None
     valor_corregido:str | None = None
     id_registro_origen: int | None = None
+    contexto:       ContextoCuarentena | None = None
 
     model_config = {"from_attributes": True}
 

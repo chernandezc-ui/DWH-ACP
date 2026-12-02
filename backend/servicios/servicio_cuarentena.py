@@ -37,24 +37,42 @@ async def listar_cuarentena(
     tamano: int = 20,
     tabla_filtro: str | None = None,
     estado_filtro: str | None = "PENDIENTE",
+    id_registro: str | None = None,
+    incluir_contexto: bool = False,
 ) -> dict:
-    """Read-through cache: TTL corto para reducir presion sobre MDM.Cuarentena."""
+    """
+    Read-through cache para el listado principal.
+    Cuando se consulta un registro individual con incluir_contexto=True, enriquece
+    con la fila real de Bronce (y fila original si es duplicado) sin crear otra ruta.
+    """
+    usar_cache = not id_registro and not incluir_contexto
     clave = _clave_cache_listar(pagina, tamano, tabla_filtro, estado_filtro)
-    cacheado = cache.obtener(clave)
-    if cacheado is not None:
-        return cacheado
+    if usar_cache:
+        cacheado = cache.obtener(clave)
+        if cacheado is not None:
+            return cacheado
 
-    resultado = await asyncio.to_thread(
-        repo.listar_pendientes,
-        pagina=pagina,
-        tamano=tamano,
-        tabla_filtro=tabla_filtro,
-        estado_filtro=estado_filtro,
-    )
-    try:
-        cache.guardar(clave, resultado, ttl_segundos=_TTL_CACHE_LISTAR_SEG)
-    except (TypeError, ValueError):
-        log.debug("Cache no serializable; salto guardado", extra={"clave": clave})
+    kwargs_repo: dict = {
+        "pagina": pagina,
+        "tamano": tamano,
+        "tabla_filtro": tabla_filtro,
+        "estado_filtro": estado_filtro,
+    }
+    if id_registro is not None:
+        kwargs_repo["id_registro"] = id_registro
+
+    resultado = await asyncio.to_thread(repo.listar_pendientes, **kwargs_repo)
+
+    if incluir_contexto and resultado.get("datos"):
+        # Limitar enriquecimiento a máximo 5 filas por llamada para proteger latencia
+        for item in resultado["datos"][:5]:
+            item["contexto"] = await asyncio.to_thread(repo.obtener_contexto_registro, item)
+
+    if usar_cache:
+        try:
+            cache.guardar(clave, resultado, ttl_segundos=_TTL_CACHE_LISTAR_SEG)
+        except (TypeError, ValueError):
+            log.debug("Cache no serializable; salto guardado", extra={"clave": clave})
     return resultado
 
 async def resolver_registro(

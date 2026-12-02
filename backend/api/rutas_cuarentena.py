@@ -68,14 +68,25 @@ async def resumen() -> RespuestaResumenCuarentena:
     dependencies=[Depends(require_rol("viewer"))],
 )
 async def listar(
-    pagina:       int = Query(default=1,  ge=1,        description="Número de página."),
-    tamano:       int = Query(default=20, ge=1, le=10000, description="Registros por página."),
-    tabla_filtro: str | None = Query(default=None,      description="Filtrar por tabla Bronce."),
-    estado_filtro: str | None = Query(default="PENDIENTE", description="Filtro de estado, ej. PENDIENTE, RESUELTO, o vacío para todos."),
+    pagina:           int = Query(default=1,  ge=1,        description="Número de página."),
+    tamano:           int = Query(default=20, ge=1, le=10000, description="Registros por página."),
+    tabla_filtro:     str | None = Query(default=None,      description="Filtrar por tabla Bronce."),
+    estado_filtro:    str | None = Query(default="PENDIENTE", description="Filtro de estado, ej. PENDIENTE, RESUELTO, o vacío para todos."),
+    id_registro:      str | None = Query(default=None,      description="Filtrar por un ID_Cuarentena específico."),
+    incluir_contexto: bool = Query(default=False,           description="Incluye fila real de Bronce y fila original si es duplicado."),
 ) -> RespuestaPaginada:
-    # Si manda "all" o vacío, buscamos todos
+    # Si manda "all" o vacío (o se pide un id_registro puntual sin estado), buscamos todos
     estado_f = None if not estado_filtro or estado_filtro.lower() == "all" else estado_filtro.upper()
-    resultado = await listar_cuarentena(pagina=pagina, tamano=tamano, tabla_filtro=tabla_filtro, estado_filtro=estado_f)
+    if id_registro and estado_filtro == "PENDIENTE":
+        estado_f = None
+    resultado = await listar_cuarentena(
+        pagina=pagina,
+        tamano=tamano,
+        tabla_filtro=tabla_filtro,
+        estado_filtro=estado_f,
+        id_registro=id_registro,
+        incluir_contexto=incluir_contexto,
+    )
     return RespuestaPaginada(
         total=resultado["total"],
         pagina=resultado["pagina"],
